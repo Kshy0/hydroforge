@@ -58,6 +58,8 @@ from hydroforge.kernels.codegen.ir import (
     AtomicAdd,
     Binary,
     Block,
+    Call,
+    Cast,
     Compare,
     Const,
     Expr,
@@ -86,6 +88,10 @@ from hydroforge.statistics.lowering import (
     StatisticsLowering,
 )
 from hydroforge.statistics.phases import (
+    CLOCK_CONTROL_LAYOUT,
+    CONTROL_CLOCK_BASE,
+    CONTROL_CLOCK_MIDPOINT,
+    CONTROL_CLOCK_PREVIOUS,
     CONTROL_LAYOUT,
     CONTROL_MACRO_INDEX,
     CONTROL_MACRO_STEPS,
@@ -93,7 +99,9 @@ from hydroforge.statistics.phases import (
     CONTROL_PHASE,
     CONTROL_WEIGHT,
     KERNEL_CONTROLS,
+    SampleFlags,
 )
+from hydroforge.statistics.point_clock import TWO_DAYS, KernelClock
 from hydroforge.statistics.reductions import (
     SampleContext,
     variable_settle,
@@ -129,7 +137,11 @@ _CONTROL_NAMES = {
     CONTROL_MACRO_STEPS: "num_macro_steps",
     CONTROL_PHASE: PHASE.name,
     CONTROL_MACRO_INDEX: "macro_step_index",
+    CONTROL_CLOCK_BASE: "clock_base",
+    CONTROL_CLOCK_MIDPOINT: "clock_midpoint",
+    CONTROL_CLOCK_PREVIOUS: "clock_previous",
 }
+_CLOCK_INDEX = torch.int32
 _RESERVED = (
     *(var.name for var in (LINEAR, MEMBER, POINT, POINT_LINEAR, SOURCE, LEVEL)),
     *(var.name for var in (POINTS, ELEMENTS)),
@@ -161,6 +173,9 @@ class StatisticsCompileContext:
     tensors: Mapping[str, torch.Tensor]
     symbol_names: Mapping[str, str]
     control_dtype: torch.dtype
+    # Per-point local days (``StatisticsPlan.point_clock``); its tables are
+    # bound in ``tensors`` and its weight slots in ``storage``.
+    clock: KernelClock | None = None
 
     def symbol(self, name: str) -> str:
         return self.symbol_names.get(name) or sanitize_symbol(name)
@@ -313,9 +328,140 @@ class StatisticsKernelPlan:
         return (*self.scatter_kernels(unrolled=False), *self.group_kernels(members))
 
 
-def _control_params(dtype: torch.dtype) -> dict[str, Param]:
+def _control_params(dtype: torch.dtype, clock: bool = False) -> dict[str, Param]:
     dtypes = {name: dtype if kind is None else kind for name, kind in CONTROL_LAYOUT}
-    return {name: Param(name, dtypes[name], "read") for name in KERNEL_CONTROLS}
+    params = {name: Param(name, dtypes[name], "read") for name in KERNEL_CONTROLS}
+    if clock:
+        params.update(
+            {name: Param(name, kind, "read") for name, kind in CLOCK_CONTROL_LAYOUT}
+        )
+    return params
+
+
+def _day_index(doubled: Expr) -> Expr:
+    """``i(x) = [x >= 0] + [x >= 2T] + [x >= 4T]`` of a doubled local
+    midpoint shifted by two days (see :mod:`hydroforge.statistics.point_clock`)."""
+
+    terms = [
+        Cast(Compare(">=", doubled, Const(k * TWO_DAYS, _CLOCK_INDEX)), _CLOCK_INDEX)
+        for k in (0, 1, 2)
+    ]
+    return Binary("+", Binary("+", terms[0], terms[1]), terms[2])
+
+
+def _ring(value: Expr, ring: int) -> Expr:
+    """``value mod ring`` for ``0 <= value < 3 ring``."""
+
+    size = Const(ring, _CLOCK_INDEX)
+    once = Select(Compare(">=", value, size), Binary("-", value, size), value)
+    return Select(Compare(">=", once, size), Binary("-", once, size), once)
+
+
+def _clock_update(
+    context: StatisticsCompileContext,
+    variable: LoweredVariable,
+    value: Expr,
+    dtype: torch.dtype,
+    point: Expr,
+    offset: Expr,
+    names: Names,
+    prefix: str,
+    controls: Mapping[str, Param],
+) -> tuple[Stmt, ...]:
+    """One sample of every operation of a variable on its points' local days.
+
+    The whole step folds into one date per point; ``point`` is the element's
+    row in the clock table, ``offset`` its element in one ring slot.  See
+    :mod:`hydroforge.statistics.point_clock`.
+    """
+
+    clock = context.clock
+    name = variable.variable.name
+    layout = context.layouts[name]
+    numel = Const(prod(layout.actual_shape), _INDEX)
+    base, midpoint, previous = (
+        _control_var(controls[item])
+        for item in (CONTROL_CLOCK_BASE, CONTROL_CLOCK_MIDPOINT, CONTROL_CLOCK_PREVIOUS)
+    )
+    weight = _control_var(controls[CONTROL_WEIGHT])
+
+    def local(role: str, kind: torch.dtype) -> Var:
+        return names.var(f"{prefix}_clock_{role}", kind)
+
+    shift, day, day_before, slot = (
+        local(role, _CLOCK_INDEX) for role in ("shift", "day", "previous_day", "slot")
+    )
+    first = local("first", torch.bool)
+    index = local("index", _INDEX)
+    table = clock.tables[name]
+    statements: list[Stmt] = [
+        # Twice the offset plus two days, so every compared instant is
+        # non-negative unless it lies at least a day before the step's date.
+        Let(
+            shift,
+            Binary(
+                "+",
+                Binary("*", Load(table, point, _CLOCK_INDEX), Const(2, _CLOCK_INDEX)),
+                Const(TWO_DAYS, _CLOCK_INDEX),
+            ),
+        ),
+        Let(day, _day_index(Binary("+", midpoint, shift))),
+        Let(day_before, _day_index(Binary("+", previous, shift))),
+        # A step opens the point's date at its first substep when the last
+        # sampled step lay in an earlier date.
+        Let(
+            first,
+            Logical(
+                "and",
+                (
+                    PhaseTest(int(SampleFlags.INNER_FIRST)),
+                    Compare(">", day, day_before),
+                ),
+            ),
+        ),
+        Let(slot, _ring(Binary("+", base, day), clock.ring)),
+        Let(index, Binary("+", Binary("*", cast(slot, _INDEX), numel), offset)),
+    ]
+    zero = Const(0, dtype)
+    for operation in variable.operations:
+        out = StoragePlan.output(name, operation.spelling)
+        match operation.outer:
+            case Reduction.MEAN | Reduction.SUM:
+                # A mean holds its sum weighted by substep width until the
+                # host divides it by the date's sampled seconds.
+                old = local(f"{operation.spelling}_old", dtype)
+                statements.extend(
+                    (
+                        Let(old, Select(first, zero, Load(out, index, dtype))),
+                        Store(
+                            out,
+                            index,
+                            Binary(
+                                "+",
+                                old,
+                                Binary("*", cast(value, dtype), cast(weight, dtype)),
+                            ),
+                        ),
+                    )
+                )
+            case Reduction.MAX | Reduction.MIN:
+                extremum = "nan_max" if operation.outer is Reduction.MAX else "nan_min"
+                folded = Call(extremum, (Load(out, index, dtype), value), dtype)
+                statements.append(
+                    If(first, (Store(out, index, value),), (Store(out, index, folded),))
+                )
+            case Reduction.FIRST:
+                statements.append(If(first, (Store(out, index, value),)))
+            case _:
+                # A date closes at a step boundary: its last value is the
+                # step's last sample.
+                statements.append(
+                    If(
+                        PhaseTest(int(SampleFlags.STEP_LAST)),
+                        (Store(out, index, value),),
+                    )
+                )
+    return tuple(statements)
 
 
 def _control_var(param: Param) -> Var:
@@ -865,6 +1011,28 @@ def _variable(
             def element_at() -> tuple[Expr | None, Expr]:
                 return MEMBER, Binary("+", Binary("*", SOURCE, row), inner)
 
+    point: Expr | None = None
+    if context.clock is not None:
+        if name in context.clock.uniform:
+            # One offset for every element: the table's only entry.
+            point = Const(0, _INDEX)
+        elif variable.layout is OutputLayout.FULL:
+            if layout.gather is not None:
+                raise ValueError(
+                    f"statistics output {name!r} is a point view; a point_clock "
+                    "spanning several time zones has no offsets for its points"
+                )
+            # The row of the element along the field's leading (point) axis:
+            # the whole coordinate, or on a rank the rows it owns.
+            point = LINEAR
+            if layout.batched:
+                point = Binary("%", point, Const(max(1, prod(output_shape)), _INDEX))
+            if len(output_shape) > 1:
+                point = Binary(
+                    "/", point, Const(max(1, prod(output_shape[1:])), _INDEX)
+                )
+        else:
+            point = POINT
     ctx = SampleContext(
         offset=offset,
         weight=_control_var(controls[CONTROL_WEIGHT]),
@@ -879,7 +1047,14 @@ def _variable(
     values = _Values(context, lowering, names, prefix, dtype, source_offset, element_at)
     value = values.value(name)
     statements.extend(values.statements)
-    statements.extend(variable_update(name, variable.operations, value, dtype, ctx))
+    if point is None:
+        statements.extend(variable_update(name, variable.operations, value, dtype, ctx))
+    else:
+        statements.extend(
+            _clock_update(
+                context, variable, value, dtype, point, offset, names, prefix, controls
+            )
+        )
     settle: tuple[Stmt, ...] = ()
     if any(operation.inner is not None for operation in variable.operations):
         settle = (*head, *variable_settle(name, variable.operations, dtype, ctx))
@@ -939,6 +1114,10 @@ def _group(
             buffers[slot.name] = Param(
                 slot.name, context.storage[slot.name].dtype, "read_write"
             )
+        clock = context.clock
+        if clock is not None:
+            table = clock.tables[name]
+            buffers.setdefault(table, Param(table, context.buffer(table).dtype, "read"))
     buffers.update(controls)
     bodies = tuple(
         _variable(context, lowering, variable, names, controls)
@@ -965,7 +1144,7 @@ def plan_statistics(
 ) -> StatisticsKernelPlan:
     """Lower every scatter and output group of ``lowering`` to kernel IR."""
 
-    controls = _control_params(context.control_dtype)
+    controls = _control_params(context.control_dtype, context.clock is not None)
     scatters = tuple(
         _scatter(
             context, lowering, scatter.name, scatter.source, controls[CONTROL_PHASE]

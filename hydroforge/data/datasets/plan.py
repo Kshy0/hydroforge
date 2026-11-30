@@ -327,6 +327,7 @@ class DatasetPlan:
         chunk_len: int,
         model_step: timedelta,
         upsampling: UpsamplingMethod | None,
+        utc_offset: timedelta | Literal["spatial"] | None = None,
     ) -> Self:
         reuse_count = compile_cadence(domain.interval, model_step, upsampling)
         schedule = SimulationSchedule._from_domain(
@@ -339,6 +340,7 @@ class DatasetPlan:
             spinup_source_count=domain.spinup_count,
             step=model_step,
             reuse_count=reuse_count,
+            utc_offset=utc_offset,
         )
         return cls(
             domain=domain,
@@ -355,5 +357,11 @@ class DatasetPlan:
             raise ValueError(f"{label} has a different temporal contract")
         if other.schedule.cadence != self.schedule.cadence:
             raise ValueError(f"{label} has a different model cadence")
+        if other.schedule.utc_offset != self.schedule.utc_offset:
+            raise ValueError(
+                f"{label} runs on a different clock (utc_offset "
+                f"{other.schedule.utc_offset!r}, expected "
+                f"{self.schedule.utc_offset!r})"
+            )
         if other.chunk_plan.chunk_len != self.chunk_plan.chunk_len:
             raise ValueError(f"{label} has a different chunk length")

@@ -49,6 +49,9 @@ RANK_ATTR = "hydroforge_rank"
 WORLD_SIZE_ATTR = "hydroforge_world_size"
 RUN_ID_ATTR = "hydroforge_run_id"
 COMMITTED_STEPS_ATTR = "hydroforge_committed_steps"
+# Local clock of the time axis (local = UTC + offset, "spatial" per cell);
+# absent when times are the source's own clock.  ``time.units`` stays naive.
+UTC_OFFSET_ATTR = "utc_offset"
 # Name of the ('saved_points',) coordinate variable; empty when none is written.
 COORDINATE_ATTR = "hydroforge_coordinate"
 TIME_DIM = "time"
@@ -89,6 +92,7 @@ class RankFileHeader:
     world_size: int
     run_id: str
     committed_steps: int = 0
+    utc_offset: str | None = None
 
     def write(self, dataset: Any) -> None:
         dataset.setncattr(FORMAT_ATTR, OUTPUT_FORMAT)
@@ -97,6 +101,8 @@ class RankFileHeader:
         dataset.setncattr(WORLD_SIZE_ATTR, self.world_size)
         dataset.setncattr(RUN_ID_ATTR, self.run_id)
         dataset.setncattr(COMMITTED_STEPS_ATTR, self.committed_steps)
+        if self.utc_offset is not None:
+            dataset.setncattr(UTC_OFFSET_ATTR, self.utc_offset)
 
     @classmethod
     def read(cls, dataset: Any, *, path: Path) -> Self:
@@ -159,6 +165,11 @@ class RankFileHeader:
             world_size=int(world_size),
             run_id=run_id,
             committed_steps=int(committed),
+            utc_offset=(
+                str(dataset.getncattr(UTC_OFFSET_ATTR))
+                if UTC_OFFSET_ATTR in present
+                else None
+            ),
         )
 
 

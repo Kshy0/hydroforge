@@ -55,6 +55,7 @@ from hydroforge.contracts.windows import (
     EveryStep,
     ExplicitWindow,
     ExplicitWindows,
+    PointClock,
     StatisticsPlan,
 )
 
@@ -81,6 +82,7 @@ __all__ = [
     "OutputUnion",
     "OutputView",
     "ParameterChange",
+    "PointClock",
     "Range",
     "SimulationSchedule",
     "SpinupSchedule",

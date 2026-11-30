@@ -9,16 +9,17 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import timedelta
+from functools import partial
 from pathlib import Path
-from typing import Any
+from typing import Annotated, Any, Literal
 
 import numpy as np
-from pydantic import Field, PrivateAttr
+from pydantic import AfterValidator, BeforeValidator, Field, PrivateAttr
 
 from hydroforge.core.arrays import canonical_float64, immutable_array
-from hydroforge.core.time import DateLike
+from hydroforge.core.time import DateLike, timedelta_microseconds, utc_offset_duration
 from hydroforge.data.datasets.base import ForcingDataset, SourceDirectory
 from hydroforge.data.datasets.keys import yearly_time_to_key
 from hydroforge.data.datasets.plan import DatasetPlan, SourceChunk, TemporalDomain
@@ -36,6 +37,15 @@ from hydroforge.data.datasets.storage import (
     variable_units,
 )
 from hydroforge.data.datasets.timeline import ReadOp, StorageLayout, TimelineScan
+from hydroforge.data.datasets.utc_offsets import (
+    ColumnGroups,
+    OffsetAlignment,
+    OffsetGroups,
+    OffsetReads,
+    column_groups,
+    shifted_convert,
+    utc_offset_value,
+)
 from hydroforge.data.datasets.values import MissingPolicy
 from hydroforge.io.files import SourceFiles
 from hydroforge.io.netcdf.coordinates import LATITUDE_NAMES, LONGITUDE_NAMES, read_axis
@@ -62,6 +72,12 @@ class _SelectionRead:
     x: slice
     positions: np.ndarray
     tiles: Mapping[tuple[int, int, bool], tuple | None]
+
+
+UTCOffset = Annotated[timedelta | np.ndarray | None, BeforeValidator(utc_offset_value)]
+RecordOffset = Annotated[
+    timedelta, AfterValidator(partial(utc_offset_duration, label="record_offset"))
+]
 
 
 def _pick_dimension(dimensions: tuple[str, ...], *names: str) -> int | None:
@@ -281,6 +297,20 @@ class NetCDFDataset(ForcingDataset):
     :func:`~hydroforge.core.units.check_units`; an unknown pair needs an
     explicit ``unit_factor``. Without ``target_units`` values are only divided
     by ``unit_factor``.
+
+    ``utc_offset`` declares the dataset's dates as local time, with
+    ``local = utc + offset``: a duration or fixed ``datetime.timezone`` for
+    every cell, or a ``(lat, lon)`` ``timedelta64`` array of per-cell offsets
+    (fixed standard time, no daylight saving).  Local time ``t`` reads the
+    records of UTC ``t - offset``; an aggregated output step reads the local
+    interval, so ``time_aggregation="sum"`` over hourly records gives local
+    days.  Offsets must be whole source records (``offset_alignment="exact"``)
+    or are rounded to the nearest record, halves away from zero
+    (``"nearest"``).  ``record_offset`` is how far each record's timestamp
+    lies after the start of the interval it represents, for example one hour
+    for hourly accumulations stamped at the end of their hour.  Model times
+    are local times; the schedule records the offset, so statistics windows
+    must not be shifted again.
     """
 
     base_dir: SourceDirectory
@@ -294,13 +324,41 @@ class NetCDFDataset(ForcingDataset):
     time_to_key: Callable[[DateLike], str] = yearly_time_to_key
     time_aggregation: TimeAggregation = None
     missing: MissingPolicy = "zero"
+    utc_offset: UTCOffset = None
+    offset_alignment: OffsetAlignment = "exact"
+    record_offset: RecordOffset = timedelta(0)
 
     _store: NetCDFStore = PrivateAttr()
     _shards: Mapping[Path, _Shard] = PrivateAttr()
     _space: GridSpace = PrivateAttr()
     _selection_read: _SelectionRead | None = PrivateAttr(default=None)
+    _shift: OffsetReads | None = PrivateAttr(default=None)
+    _shift_columns: ColumnGroups = PrivateAttr(default=())
+    _offset_groups: OffsetGroups | None = PrivateAttr(default=None)
+
+    @property
+    def _shifted(self) -> bool:
+        return self.utc_offset is not None or self.record_offset != timedelta(0)
+
+    def _clock_utc_offset(self) -> timedelta | Literal["spatial"] | None:
+        groups = self._offset_groups
+        if self.utc_offset is None or groups is None:
+            return None
+        return groups.clock
+
+    def _spatial_clock(self) -> np.ndarray | None:
+        groups = self._offset_groups
+        if self.utc_offset is None or groups is None or groups.cells is None:
+            return None
+        offsets = np.array(
+            [timedelta_microseconds(offset) for offset in groups.offsets],
+            dtype=np.int64,
+        )
+        return offsets[groups.cells]
 
     def _compile_plan(self, domain: TemporalDomain) -> DatasetPlan:
+        if self._shifted:
+            return self._compile_shifted_plan(domain)
         layout = StorageLayout(
             base_dir=Path(self.base_dir),
             prefix=self.prefix,
@@ -345,6 +403,100 @@ class NetCDFDataset(ForcingDataset):
         self._space = grid.space()
         return plan
 
+    def _compile_shifted_plan(self, domain: TemporalDomain) -> DatasetPlan:
+        """Compile reads of UTC records shifted to local time, per offset group."""
+
+        cls = type(self)
+        if (
+            cls._storage_offset is not NetCDFDataset._storage_offset
+            or cls._read_times is not NetCDFDataset._read_times
+        ):
+            # Shifted reads compile their own record times.
+            raise ValueError(
+                f"{cls.__name__} relabels its storage times; declare "
+                "record_offset instead of overriding _storage_offset or "
+                "_read_times to combine it with utc_offset"
+            )
+
+        layout = StorageLayout(
+            base_dir=Path(self.base_dir),
+            prefix=self.prefix,
+            suffix=self.suffix,
+            time_to_key=self.time_to_key,
+        )
+        inspection = SourceFiles.inspect(label=SOURCE_FILE_LABEL)
+        grid = _GridShards(self.var_name)
+        resolved: list[OffsetGroups] = []
+
+        def resolve(interval: timedelta) -> tuple[timedelta, ...]:
+            groups = OffsetGroups.resolve(
+                self.utc_offset,
+                record_offset=self.record_offset,
+                interval=interval,
+                alignment=self.offset_alignment,
+            )
+            resolved.append(groups)
+            return groups.storage
+
+        unaligned = (
+            self.utc_offset if isinstance(self.utc_offset, timedelta) else timedelta(0)
+        )
+        scan, domain = scan_storage(
+            self,
+            domain,
+            layout,
+            inspection,
+            storage_offset=self.record_offset - unaligned,
+            inspect_variable=grid.inspect,
+            resolve_offsets=resolve,
+        )
+        groups = resolved[-1]
+        space = grid.space()
+        if (
+            isinstance(self.utc_offset, np.ndarray)
+            and self.utc_offset.shape != space.shape
+        ):
+            raise ValueError(
+                f"utc_offset has shape {self.utc_offset.shape}, but the grid "
+                f"of {self.var_name!r} has shape {space.shape}"
+            )
+        self._offset_groups = groups
+        plan = self._planned(
+            domain,
+            storage_chunk_len(
+                self.chunk_len,
+                domain,
+                layout,
+                inspection,
+                scan,
+                storage_offset=groups.storage[0],
+                plan=self._planned_chunk_len,
+            ),
+        )
+        self._locate_support(scan, plan)
+        aggregated = self.time_aggregation is not None
+        reads, records = OffsetReads.compile(
+            groups,
+            plan.chunk_plan,
+            interval=scan.source_interval if aggregated else None,
+            factor=scan.aggregation_factor if aggregated else 1,
+        )
+        unit_factor, unit_scale, unit_offset = resolve_units(self, grid.units)
+        self._store = NetCDFStore(
+            files=inspection.files(),
+            layout=layout,
+            timeline=scan.freeze_records(records),
+            unit_factor=unit_factor,
+            aggregation=self.time_aggregation,
+            unit_scale=unit_scale,
+            unit_offset=unit_offset,
+        )
+        self._shards = grid.shards
+        self._space = space
+        self._shift = reads
+        self._shift_columns = column_groups(groups.cells, None)
+        return plan
+
     def _storage_offset(self) -> timedelta:
         """Storage time minus logical time of each record."""
 
@@ -369,20 +521,62 @@ class NetCDFDataset(ForcingDataset):
 
     def _mapped(self, source_indices: np.ndarray, target_ids: np.ndarray):
         space = self._space.select(source_indices)
+        shift = {}
+        if self._shift is not None:
+            columns = column_groups(self._shift.groups.cells, space.selection)
+            shift["_shift_columns"] = columns
+            present = sorted({group for group, _columns in columns})
+            if present and len(present) < len(self._shift.groups.offsets):
+                shift.update(self._narrowed(present))
         return self._view(
             _space=space,
             _target_ids=target_ids,
             _selection_read=_selection_read(
                 space, {shard.tile for shard in self._shards.values()}
             ),
+            **shift,
         )
+
+    def _narrowed(self, present: list[int]) -> dict[str, Any]:
+        """Reads of only the offset groups of a view's cells.
+
+        A view keeps the dataset's clock (``"spatial"``: shards of one run
+        agree); it only skips the records no selected cell reads.  Every
+        group still reads its own records, so values are unchanged.
+        """
+
+        timeline = self._store.timeline
+        aggregated = self.time_aggregation is not None
+        reads, records = OffsetReads.compile(
+            self._shift.groups,
+            self.chunk_plan,
+            interval=timeline.source_interval if aggregated else None,
+            factor=timeline.aggregation_factor if aggregated else 1,
+            present=present,
+        )
+        store = replace(self._store, timeline=timeline.with_records(records))
+        return {"_shift": reads, "_store": store}
 
     def _read_source(self, index: int) -> np.ndarray | dict[str, np.ndarray]:
         # An aggregated chunk reads ``aggregation_factor`` records per row.
         operations = self._store.timeline.reads[index]
-        return self._converted(
+        rows = sum(len(rows) for _key, rows in operations)
+        if self._shift is None:
+            return self._converted(self._read_operations(operations), rows)
+
+        # Each group checks only the records it reads: a missing value in a
+        # record another group needs is not this cell's concern.
+        def finish(block: np.ndarray) -> np.ndarray | dict[str, np.ndarray]:
+            return self._convert(
+                self._ingest(block, block.shape[0], label="source chunk")
+            )
+
+        return shifted_convert(
             self._read_operations(operations),
-            sum(len(rows) for _key, rows in operations),
+            self._shift,
+            self._shift_columns,
+            index,
+            finish,
         )
 
     def _read_operations(self, operations: Sequence[ReadOp]) -> np.ndarray:
@@ -451,11 +645,30 @@ class NetCDFDataset(ForcingDataset):
         )
 
     def _first_frame_missing(self) -> np.ndarray:
-        """``(Y, X)`` mask of missing values in the frame at ``start_date``."""
+        """``(Y, X)`` mask of missing values in the frame at ``start_date``.
+
+        Shifted cells read the first record of their own offset group.
+        """
 
         main = self.chunk_plan[self.chunk_plan.num_spinup_chunks]
-        first = main.source_start + self._storage_offset()
-        key, rows = self._store.timeline.operations([first])[0]
+        if self._shift is None:
+            return self._frame_missing(main.source_start + self._storage_offset())
+        groups = self._shift.groups
+        frames = [self._frame_missing(main.source_start + o) for o in groups.storage]
+        if groups.cells is None:
+            return frames[0]
+        missing = np.empty(frames[0].shape, dtype=bool)
+        flat = missing.reshape(-1)
+        for group, frame in enumerate(frames):
+            cells = groups.cells == group
+            flat[cells] = frame.reshape(-1)[cells]
+        return missing
+
+    def _frame_missing(self, first: DateLike) -> np.ndarray:
+        """``(Y, X)`` mask of missing values in the record stamped ``first``."""
+
+        key, index = self._store.timeline._locations()[first]
+        rows = (index,)
         path = self._store.path(key)
         axes = self._shards[path].axes
         with self._store.files.open_netcdf(path) as dataset:

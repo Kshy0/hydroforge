@@ -226,7 +226,19 @@ class ForcingDataset(HydroForgeModel, ABC):
             chunk_len=chunk_len,
             model_step=self.model_step,
             upsampling=self.upsampling,
+            utc_offset=self._clock_utc_offset(),
         )
+
+    def _clock_utc_offset(self) -> timedelta | Literal["spatial"] | None:
+        """The UTC offset this dataset shifts its records to (``None``: none)."""
+
+        return None
+
+    def _spatial_clock(self) -> np.ndarray | None:
+        """The applied offset (microseconds) of every value cell of a
+        ``"spatial"`` clock, ``None`` when this dataset cannot tell."""
+
+        return None
 
     # ------------------------------------------------------------------
     # Compiled identity
@@ -596,6 +608,17 @@ class CompositeDataset(ForcingDataset, ABC):
         self, reference: ForcingDataset, child: ForcingDataset, *, label: str
     ) -> None:
         reference._plan.require_equivalent(child._plan, label=label)
+        if reference._plan.schedule.utc_offset == "spatial":
+            # "spatial" names no clock: every cell's offset must agree.
+            mine, theirs = reference._spatial_clock(), child._spatial_clock()
+            if mine is None or theirs is None:
+                raise ValueError(
+                    f"{label} runs on a spatial clock whose offsets are not "
+                    "known, so it cannot be shown to share the other "
+                    "variables' clock"
+                )
+            if not np.array_equal(mine, theirs):
+                raise ValueError(f"{label} runs on a different spatial clock")
         space, other = reference.space, child.space
         if type(space) is not type(other):
             raise ValueError(f"{label} cannot mix grid and point sources")
@@ -617,6 +640,9 @@ class CompositeDataset(ForcingDataset, ABC):
             windows[0][1], windows[1][1]
         ):
             raise ValueError(f"{label} must share the same sampling windows")
+
+    def _spatial_clock(self) -> np.ndarray | None:
+        return self._reference._spatial_clock()
 
     def __len__(self) -> int:
         return len(self._reference)

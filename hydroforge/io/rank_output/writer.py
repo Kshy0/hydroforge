@@ -528,7 +528,8 @@ def _create_output_files(
                     sv_values.dtype,
                 )
                 sv_var = ncfile.createVariable(
-                    sv_name,
+                    # A spec may name its file variable apart from its key.
+                    sv_spec.get("name", sv_name),
                     storage_dtype,
                     (sv_dim,),
                 )
@@ -638,8 +639,10 @@ class RankOutputWriter:
         event_sink: Any,
         run_id: str | None = None,
         on_failure: Callable[[BaseException], None] | None = None,
+        utc_offset: str | None = None,
     ) -> None:
         self.output_dir = output_dir
+        self.utc_offset = utc_offset
         self.rank = rank
         self.world_size = world_size
         self.ensemble_member_ids = ensemble_member_ids
@@ -874,6 +877,7 @@ class RankOutputWriter:
             rank=self.rank,
             world_size=self.world_size,
             run_id=run_id,
+            utc_offset=self.utc_offset,
         )
         planned_by_variable: dict[str, tuple[Path, ...]] = {}
         batch_events: list[ModelEvent] = []

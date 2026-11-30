@@ -42,6 +42,7 @@ from hydroforge.io.rank_output.schema import (
     RANK_ATTR,
     RUN_ID_ATTR,
     TIME_DIM,
+    UTC_OFFSET_ATTR,
     VERSION_ATTR,
     WORLD_SIZE_ATTR,
     RankFileHeader,
@@ -101,6 +102,18 @@ class NetCDFTimeline:
     aggregation_factor: int
     reads: tuple[tuple[ReadOp, ...], ...]
     _packed: tuple[Any, ...] | None = field(default=None, repr=False, compare=False)
+
+    def with_records(self, records: Sequence[Sequence[DateLike]]) -> NetCDFTimeline:
+        """This timeline reading the explicit ``records`` of every chunk."""
+
+        locations = self._locations()
+        return NetCDFTimeline(
+            locations=locations,
+            keys=self.keys,
+            source_interval=self.source_interval,
+            aggregation_factor=self.aggregation_factor,
+            reads=tuple(_operations(locations, times) for times in records),
+        )
 
     def operations(self, times: Iterable[DateLike]) -> tuple[ReadOp, ...]:
         """Storage reads of arbitrary output times (aggregation expanded)."""
@@ -343,6 +356,8 @@ class TimelineScan:
         self.locations: dict[DateLike, tuple[str, int]] = {}
         self.source_interval: timedelta | None = None
         self.aggregation_factor = 1
+        # ``utc_offset`` attributes of the scanned files (None: not recorded).
+        self.clocks: set[str | None] = set()
 
     def scan(
         self,
@@ -435,6 +450,51 @@ class TimelineScan:
                 f"Missing support timestamp {time} in {self._layout.path(key).name}"
             ) from None
         self.locations[time] = (key, index)
+
+    def probe_interval(
+        self, required: Sequence[DateLike], *, support_width: timedelta | None
+    ) -> timedelta:
+        """The record interval of the first existing files ``required`` reads.
+
+        Files are scanned in time order until two records are known; the
+        full scan reads them as well.
+        """
+
+        found: set[DateLike] = set()
+        checked: set[str] = set()
+        for time in sorted(set(required)):
+            keys = {self._key(time)}
+            if support_width is not None:
+                keys.update(
+                    _support_keys(self._key, ((time, time + support_width),), (time,))
+                )
+            for key in sorted(keys.difference(checked)):
+                checked.add(key)
+                if not self._layout.path(key).exists():
+                    continue
+                self._scan_files((key,))
+                found.update(self.file_times[key])
+                if len(found) >= 2:
+                    return _source_interval(sorted(found))
+        raise ValueError(
+            "Unable to infer the source record interval: the files this "
+            "dataset reads hold fewer than two records"
+        )
+
+    def freeze_records(self, records: Sequence[Sequence[DateLike]]) -> NetCDFTimeline:
+        """Compile the reads of explicit record times, one sequence per chunk."""
+
+        try:
+            reads = tuple(_operations(self.locations, times) for times in records)
+        except KeyError as error:
+            raise ValueError(f"Missing source record {error.args[0]}") from None
+        return NetCDFTimeline(
+            locations=frozen_dict(self.locations),
+            keys=tuple(sorted(self.file_times)),
+            source_interval=self.source_interval,
+            aggregation_factor=self.aggregation_factor,
+            reads=reads,
+        )
 
     def freeze(
         self,
@@ -529,8 +589,16 @@ class TimelineScan:
             COMMITTED_STEPS_ATTR,
         }
         if not protocol.intersection(dataset.ncattrs()):
+            # An external file may still declare the clock of its dates.
+            present = dataset.ncattrs()
+            self.clocks.add(
+                str(dataset.getncattr(UTC_OFFSET_ATTR))
+                if UTC_OFFSET_ATTR in present
+                else None
+            )
             return None
         header = RankFileHeader.read(dataset, path=path)
+        self.clocks.add(header.utc_offset)
         variable = dataset.variables[self._variable]
         if time_variable.dimensions != (TIME_DIM,) or (
             not variable.dimensions or variable.dimensions[0] != TIME_DIM

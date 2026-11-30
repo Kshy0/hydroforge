@@ -110,6 +110,12 @@ class ERA5LandAccumDataset(NetCDFDataset):
     clip_incremental_negative: bool = True
 
     def _compile_plan(self, domain: TemporalDomain) -> DatasetPlan:
+        if self._shifted:
+            raise ValueError(
+                "ERA5LandAccumDataset does not support utc_offset or "
+                "record_offset: its records are stamped at the end of their "
+                "interval and accumulate from 00 UTC"
+            )
         if self.time_aggregation is not None:
             raise ValueError(
                 "ERA5LandAccumDataset does not support time_aggregation: "

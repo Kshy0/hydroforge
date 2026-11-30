@@ -284,6 +284,14 @@ class MultiRankStatsReader(HydroForgeModel):
         return self._view.stop - self._view.start
 
     @property
+    def utc_offset(self) -> str | None:
+        """The clock the output's dates are on: its files' ``utc_offset``
+        (``"+HH:MM"``, ``"spatial"`` with per-point ``utc_offset_seconds``,
+        or ``None`` for UTC)."""
+
+        return self._catalog.utc_offset
+
+    @property
     def times(self) -> tuple[DateLike, ...]:
         """Return the timestamps of this reader's view."""
 

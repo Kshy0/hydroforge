@@ -33,6 +33,7 @@ from tqdm import tqdm
 from hydroforge.core.arrays import canonical_float64, canonical_floating_array
 from hydroforge.core.errors import cleanup_on_exit
 from hydroforge.core.naming import sanitize_symbol, validate_netcdf_name
+from hydroforge.core.time import utc_offset_label
 from hydroforge.core.validation import HydroForgeModel
 from hydroforge.data.datasets.base import ForcingDataset, TorchDevice
 from hydroforge.data.datasets.exported import ExportedDataset
@@ -470,7 +471,12 @@ def export_catchment_data(
 
             out_dir.mkdir(parents=True, exist_ok=True)
             calendar = dataset.simulation_schedule.calendar
-            header = RankFileHeader(rank=0, world_size=1, run_id=str(uuid4()))
+            header = RankFileHeader(
+                rank=0,
+                world_size=1,
+                run_id=str(uuid4()),
+                utc_offset=utc_offset_label(dataset.simulation_schedule.utc_offset),
+            )
 
             def create(stack: ExitStack, path: Path, name: str) -> tuple[Any, Any, Any]:
                 output = stack.enter_context(

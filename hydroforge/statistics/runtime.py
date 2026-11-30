@@ -11,7 +11,7 @@ import math
 import weakref
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timedelta
 from functools import partial
 from pathlib import Path
 from types import MappingProxyType
@@ -29,11 +29,19 @@ from hydroforge.core.arrays import find_indices_in_torch
 from hydroforge.core.devices import devices_match
 from hydroforge.core.errors import cleanup_on_exit
 from hydroforge.core.events import ConsoleEventSink, emit
-from hydroforge.core.expr import Reduction, ScatterSource, TensorSource
+from hydroforge.core.expr import (
+    Reduction,
+    ScatterSource,
+    StatisticOperation,
+    TensorSource,
+    parse_operation,
+)
 from hydroforge.core.naming import sanitize_symbol
+from hydroforge.core.time import utc_offset_label
 from hydroforge.io.netcdf.encoding import saved_dtype
 from hydroforge.io.rank_output.schema import TIME_UNITS
 from hydroforge.io.rank_output.writer import RankOutputWriter
+from hydroforge.kernels.emulated import EmulatedTensor
 from hydroforge.kernels.toolchain import CompileRequest
 from hydroforge.kernels.toolchain.python import release_generated_module
 from hydroforge.platform.backend import Backend
@@ -50,6 +58,8 @@ from hydroforge.statistics.layout import (
     compile_statistics,
 )
 from hydroforge.statistics.phases import (
+    CLOCK_CONTROL_LAYOUT,
+    CLOCK_CONTROLS,
     CONTROL_ACCUM_WEIGHT,
     CONTROL_FLAGS,
     CONTROL_LAYOUT,
@@ -57,10 +67,24 @@ from hydroforge.statistics.phases import (
     CONTROL_MACRO_STEPS,
     CONTROL_OLD_WEIGHT,
     CONTROL_PHASE,
-    CONTROL_STATE,
     CONTROL_WEIGHT,
+    RESERVED_CONTROLS,
     SampleFlags,
     sample_phase,
+)
+from hydroforge.statistics.local_windows import (
+    ClockVariable,
+    FoldDate,
+    FoldInner,
+    LocalFold,
+    LocalWindows,
+    Publish,
+    ResetInner,
+)
+from hydroforge.statistics.point_clock import (
+    KernelClock,
+    PointClockState,
+    PointClockTimeline,
 )
 from hydroforge.statistics.sinks import (
     MemorySink,
@@ -185,6 +209,11 @@ class StatisticsRuntime:
     event_sink: Any = field(default_factory=ConsoleEventSink)
 
     kernels_dir: Path | None = field(init=False, default=None, repr=False)
+    # Without a point clock (class defaults, so a runtime assembled without
+    # ``__post_init__`` keeps the plain control path).
+    _clock_timeline = None
+    _clock_state = None
+    _ring_slots = frozenset()
     static_vars: dict[str, dict[str, Any]] = field(
         init=False,
         default_factory=dict,
@@ -200,7 +229,50 @@ class StatisticsRuntime:
             self.kernels_dir = self.output_dir / "generated_kernels"
             self.kernels_dir.mkdir(parents=True, exist_ok=True)
 
-        self._controller = StatisticsWindowController(self.windows, self.schedule)
+        point_clock = self.windows.point_clock
+        # A point clock closes each point's day in the kernels: on the host
+        # every step is a window, and dates publish from the clock.
+        self._clock_timeline: PointClockTimeline | None = None
+        self._clock_state: PointClockState | None = None
+        # (ring base, doubled midpoint, previous sampled doubled midpoint) of
+        # the begun step.
+        self._clock_values = (0, 0, 0)
+        self._clock_tensors: dict[str, torch.Tensor] = {}
+        # Output key -> (point axis, {offset seconds: rows}, mean divisor or
+        # None); a divisor maps offset seconds to the rows' sampled seconds.
+        self._clock_fill: dict[str, tuple[int, dict[int, torch.Tensor], bool]] = {}
+        self._kernel_clock: KernelClock | None = None
+        self._ring_slots: frozenset[str] = frozenset()
+        # The user's outputs, apart from the kernels' day partials of the
+        # same names, and the local windows built from those days.
+        self._clock_outputs: dict[str, torch.Tensor] = {}
+        self._clock_encoded: frozenset[str] = frozenset()
+        self._clock_operations: dict[str, tuple[StatisticOperation, ...]] = {}
+        self._clock_windows: LocalWindows | None = None
+        self._clock_fold: LocalFold | None = None
+        if point_clock is not None:
+            if self.schedule is None:
+                raise ValueError(
+                    "a statistics point_clock requires simulation_schedule"
+                )
+            self._clock_timeline = PointClockTimeline(point_clock, self.schedule)
+            self._clock_state = PointClockState(self._clock_timeline)
+        self._controller = StatisticsWindowController(
+            self.windows if point_clock is None else StatisticsPlan(), self.schedule
+        )
+        # The clock of the time axis: per point, or the forcing's.
+        clock = (
+            (
+                timedelta(seconds=self._clock_timeline.classes[0])
+                if len(self._clock_timeline.classes) == 1
+                else "spatial"
+            )
+            if point_clock is not None
+            else None
+            if self.schedule is None
+            else self.schedule.utc_offset
+        )
+        self._clock_label = utc_offset_label(clock)
         self._step_flags = 0
         # Host mirror of the window sample weight sum (see ``sample``).
         self._wide_weights = False
@@ -278,7 +350,7 @@ class StatisticsRuntime:
                 )
             )
         }
-        reserved = self._storage_plan.slots.keys() | CONTROL_STATE
+        reserved = self._storage_plan.slots.keys() | RESERVED_CONTROLS
 
         def bind_model(name: str) -> None:
             # Kernels bind model tensors and statistics storage by name: a
@@ -299,6 +371,7 @@ class StatisticsRuntime:
             bind_model(scatter.source.index)
         # The needed targets and contributing sources of restricted scatters.
         required_tensors.update(self._scatter_topology)
+        required_tensors.update(self._clock_tensors)
         for variable in ir.variables:
             if variable.output_group != "__full__":
                 bind_model(variable.output_group)
@@ -329,6 +402,14 @@ class StatisticsRuntime:
             (name, control_dtype if dtype is None else dtype)
             for name, dtype in CONTROL_LAYOUT
         )
+        if self._clock_timeline is not None:
+            # Widest first keeps every view aligned: the int64 clock entries
+            # lead the slab and its int32 ring base closes it.
+            wide = tuple(item for item in CLOCK_CONTROL_LAYOUT if item[1].itemsize == 8)
+            narrow = tuple(
+                item for item in CLOCK_CONTROL_LAYOUT if item[1].itemsize != 8
+            )
+            layout = (*wide, *layout, *narrow)
         if self.device.type == "mps":
             # An unpinned host copy to MPS waits for the whole queue; queued
             # fills keep sampling asynchronous.
@@ -360,6 +441,10 @@ class StatisticsRuntime:
             host_slots.append((host, {}, None if streams is None else streams.Event()))
         offset = 0
         for name, dtype in layout:
+            if offset % dtype.itemsize:
+                raise AssertionError(
+                    f"statistics control {name!r} is misaligned in its slab"
+                )
             stop = offset + dtype.itemsize
             required_tensors[name] = control_buffer[offset:stop].view(dtype)
             for host, views, _event in host_slots:
@@ -421,7 +506,14 @@ class StatisticsRuntime:
         self,
         compilation: StatisticsCompilation,
     ) -> None:
-        """Materialize one trusted compiler-owned statistics program."""
+        """Materialize one trusted compiler-owned statistics program.
+
+        With a point clock the kernels run a derived program of the day
+        partials the outputs need; the outputs themselves are the user's.
+        """
+        user = compilation
+        if self._clock_timeline is not None:
+            compilation = self._clock_kernel_compilation(compilation)
         self._variable_ops = {
             name: list(operations)
             for name, operations in compilation.variable_ops.items()
@@ -467,6 +559,19 @@ class StatisticsRuntime:
             self._variable_ops,
             self.ensemble_size,
         )
+        timeline = self._clock_timeline
+        # A point clock keeps a ring of slots of every variable's storage;
+        # shapes elsewhere stay the logical one.
+        self._ring_slots = (
+            frozenset()
+            if timeline is None
+            else frozenset(
+                slot.name
+                for slot in self._storage_plan.slots.values()
+                if slot.owner in self._variable_ops
+            )
+        )
+        ring = 1 if timeline is None else timeline.ring
         for slot in self._storage_plan.slots.values():
             if slot.owner in self._variable_ops:
                 layout = self._statistics_layouts[slot.owner]
@@ -477,7 +582,7 @@ class StatisticsRuntime:
                     )
             self.backend.validate_extent(
                 f"statistics buffer {slot.name!r}",
-                math.prod(slot.shape),
+                math.prod(slot.shape) * (ring if slot.name in self._ring_slots else 1),
                 self.block_size * self._indexed_storage_rows.get(slot.name, 1),
             )
         for slot in self._storage_plan.slots.values():
@@ -500,15 +605,22 @@ class StatisticsRuntime:
                 )
             else:
                 initial = 0
-            self._storage[slot.name] = self._full_tensor(slot.shape, initial, dtype)
+            shape = (ring, *slot.shape) if slot.name in self._ring_slots else slot.shape
+            self._storage[slot.name] = self._full_tensor(shape, initial, dtype)
             if slot.output:
                 self._output_keys.append(slot.name)
+        # A point clock's mean divides by the host's sampled seconds instead
+        # of an accumulated float32 window weight.
         self._weight_guard = (
-            has_mean and self._statistics_control_dtype() == torch.float32
+            has_mean
+            and timeline is None
+            and self._statistics_control_dtype() == torch.float32
         )
 
-        for var_name in self._variable_ops:
-            operation_nodes = self._statistics_program.operations[var_name]
+        if timeline is not None:
+            self._allocate_clock_outputs(user)
+        for var_name in user.variable_ops:
+            operation_nodes = user.program.operations[var_name]
             field_info = self._field_registry[var_name]
             metadata = field_info.tensor
             layout = self._statistics_layouts[var_name]
@@ -536,8 +648,8 @@ class StatisticsRuntime:
                 meta = {
                     "full_output": full_output,
                     "tensor_shape": tensor_shape,
-                    "dtype": self._storage[out_name].dtype,
-                    "actual_shape": tuple(self._storage[out_name].shape),
+                    "dtype": self._output_tensor(out_name).dtype,
+                    "actual_shape": self._logical_shape(out_name),
                     "batched": layout.batched,
                     "output_coord": output_coord,
                     "dim_coords": dim_coords,
@@ -553,16 +665,252 @@ class StatisticsRuntime:
                 # Compound outputs (e.g. max_mean) publish at outer closes
                 outer_outputs[out_name] = operation.compound
 
+        inner_keys = tuple(name for name, outer in outer_outputs.items() if not outer)
+        outer_keys = tuple(name for name, outer in outer_outputs.items() if outer)
+        if timeline is not None:
+            self._bind_clock_tables(timeline)
+            self._clock_keys = (inner_keys, outer_keys)
+            # Host windows are single steps: dates publish from the clock.
+            inner_keys = outer_keys = ()
+            self._start_local_windows()
         self.window_state = WindowState(
-            inner_outputs=tuple(
-                name for name, outer in outer_outputs.items() if not outer
-            ),
-            outer_outputs=tuple(name for name, outer in outer_outputs.items() if outer),
+            inner_outputs=inner_keys,
+            outer_outputs=outer_keys,
             mean_count_limit=min(mean_count_limits) if mean_count_limits else None,
         )
         # Generate kernels and prepare states for all requested variables/ops
         self._compile_program(self._statistics_layouts)
         self._publish_launch()
+
+    def _output_tensor(self, name: str) -> torch.Tensor:
+        """The buffer of output ``name`` (a point clock keeps its own)."""
+
+        if self._clock_timeline is not None:
+            return self._clock_outputs[name]
+        return self._storage[name]
+
+    def _logical_shape(self, name: str) -> tuple[int, ...]:
+        """The shape of one record of output ``name``."""
+
+        return tuple(self._output_tensor(name).shape)
+
+    def _clock_kernel_compilation(
+        self, user: StatisticsCompilation
+    ) -> StatisticsCompilation:
+        """The program of the day partials a point clock's outputs need.
+
+        Every local window is a union of local days, so the kernels fold
+        each variable's samples into its local days only: the reduction of
+        every simple output and the inner reduction of every compound one.
+        """
+
+        operations: dict[str, tuple[StatisticOperation, ...]] = {}
+        for name, items in user.program.operations.items():
+            needed = {
+                item.outer if item.inner is None else item.inner for item in items
+            }
+            operations[name] = tuple(
+                parse_operation(reduction.value)
+                for reduction in sorted(needed, key=lambda item: item.value)
+            )
+            self._clock_operations[name] = tuple(items)
+        program = StatisticsProgram(
+            operations=MappingProxyType(operations), sources=user.program.sources
+        )
+        return compile_statistics(
+            {
+                name: [item.spelling for item in items]
+                for name, items in operations.items()
+            },
+            program,
+            tensors=self._tensor_registry,
+            fields=self._field_registry,
+            scatter_extents=self.installation.scatter_extents,
+            ensemble_size=self.ensemble_size,
+            precisions=self.precisions,
+        )
+
+    def _allocate_clock_outputs(self, user: StatisticsCompilation) -> None:
+        """The buffers of the user's outputs: each holds its last record.
+
+        The host folds local windows in torch; Metal has no float64 tensors,
+        so a variable with encoded float64 day partials folds on the CPU, and
+        every output of it (its index outputs too) lives there.
+        """
+
+        self._output_keys = []
+        plan = build_storage_plan(
+            user.program, user.layouts, list(user.variable_ops), self.ensemble_size
+        )
+        decoded = {
+            name
+            for name, operations in self._variable_ops.items()
+            if any(
+                isinstance(self._storage[StoragePlan.output(name, op)], EmulatedTensor)
+                for op in operations
+            )
+        }
+        for slot in plan.slots.values():
+            if not slot.output:
+                continue
+            missing = float("nan") if slot.dtype.is_floating_point else -1
+            on_cpu = slot.owner in decoded or (
+                self.device.type == "mps" and slot.dtype == torch.float64
+            )
+            device = torch.device("cpu") if on_cpu else self.device
+            self._clock_outputs[slot.name] = torch.full(
+                slot.shape, missing, dtype=slot.dtype, device=device
+            )
+            self._output_keys.append(slot.name)
+
+    def _clock_rows(self, name: str, coordinate: str) -> np.ndarray | None:
+        """The clock coordinate IDs of an output's rows, ``None`` when its
+        rows are not rows of that coordinate.
+
+        Saved points of one of its selections and the whole coordinate (on a
+        rank, the rows it owns; its other axes may be views) qualify; grid
+        fields, their views and point views have no such row.
+        """
+
+        info = self._field_registry[name]
+        dims = info.tensor.dim_coords
+        owner = None if dims is None else dims.split(".")[-1]
+        output = info.output_coord
+        if owner != coordinate or output is None:
+            return None
+        layout = self._statistics_layouts[name]
+        if info.output_index is None:
+            # The field's gather, not the layout's: a rank holding none of a
+            # point view's points elides it, and must still reject it.
+            if info.output_gather is not None or layout.gather is not None:
+                return None
+            if layout.axes is not None:
+                rows = layout.axes[0]
+                if rows.table is not None or rows.start != 0 or rows.step != 1:
+                    return None
+        ids = self._coord_cache[output]
+        if layout.actual_shape[int(layout.batched)] != ids.shape[0]:
+            raise ValueError(
+                f"statistics output {name!r} has "
+                f"{layout.actual_shape[int(layout.batched)]} points but "
+                f"{ids.shape[0]} {output!r} IDs"
+            )
+        return ids
+
+    def _bind_clock_tables(self, timeline: PointClockTimeline) -> None:
+        """Each output point's offset in seconds, and the rows of each offset.
+
+        An output on the clock's coordinate (saved points of one of its
+        selections, or the whole coordinate) reads every point's own offset.
+        Any other output (a grid field, a view, a point view) has no point
+        IDs: it takes the clock's offset when every point has the same one,
+        and a clock spanning several time zones rejects it.
+        """
+
+        coordinate = timeline.clock.coordinate
+        single = len(timeline.classes) == 1
+        tables: dict[str, str] = {}
+        tensors: dict[str, torch.Tensor] = {}
+        uniform: set[str] = set()
+        by_coordinate: dict[str, tuple[str, dict[int, torch.Tensor]]] = {}
+        fill: dict[str, tuple[int, dict[int, torch.Tensor], bool]] = {}
+        offsets: dict[str, np.ndarray] = {}
+
+        def table_name(label: str) -> str:
+            table = f"__hf_clock_offset_{self._get_safe_name(label)}"
+            if table in self._tensor_registry or table in self._storage:
+                raise ValueError(
+                    f"statistics point clock table {table!r} collides "
+                    "with another buffer"
+                )
+            return table
+
+        for name in self._variable_ops:
+            for operation in self._variable_ops[name]:
+                key = StoragePlan.output(name, operation)
+                if not self._storage[key].dtype.is_floating_point:
+                    # A point without a sampled local day is NaN on its date.
+                    raise ValueError(
+                        f"statistics output {key!r} is "
+                        f"{self._storage[key].dtype}; a point_clock needs "
+                        "floating-point outputs to mark points without a day"
+                    )
+            layout = self._statistics_layouts[name]
+            rows = layout.actual_shape[int(layout.batched)]
+            ids = self._clock_rows(name, coordinate)
+            if ids is None:
+                if not single:
+                    raise ValueError(
+                        f"statistics output {name!r} is not on the point clock "
+                        f"coordinate {coordinate!r} (a grid field, a view or a "
+                        "point view), so its points have no offsets of their "
+                        "own; it needs a point clock giving every point one "
+                        f"offset, but this one spans {len(timeline.classes)}"
+                    )
+                (seconds,) = timeline.classes
+                table = table_name(f"uniform_{name}")
+                tensors[table] = torch.tensor([seconds], dtype=torch.int32).to(
+                    self.device
+                )
+                tables[name] = table
+                uniform.add(name)
+                classes = {seconds: torch.arange(rows, device=self.device)}
+            else:
+                output = self._field_registry[name].output_coord
+                if output not in by_coordinate:
+                    seconds = timeline.offset_seconds(ids, label=output)
+                    table = table_name(output)
+                    tensors[table] = torch.as_tensor(seconds).to(self.device)
+                    by_coordinate[output] = (
+                        table,
+                        {
+                            int(value): torch.as_tensor(
+                                np.flatnonzero(seconds == value)
+                            ).to(self.device)
+                            for value in np.unique(seconds)
+                        },
+                    )
+                    offsets[output] = seconds
+                table, classes = by_coordinate[output]
+                tables[name] = table
+            for operation in self._variable_ops[name]:
+                fill[StoragePlan.output(name, operation)] = (
+                    int(layout.batched),
+                    classes,
+                    operation == Reduction.MEAN.value,
+                )
+        # One offset everywhere labels the files with it; several, per point.
+        # Every file holds one coordinate, so each keeps the one name.
+        for output, seconds in offsets.items() if not single else ():
+            static = "utc_offset_seconds"
+            key = static if len(offsets) == 1 else f"{static}@{output}"
+            if key in self.static_vars or any(
+                spec.get("name", name) == static and spec["coordinate"] == output
+                for name, spec in self.static_vars.items()
+            ):
+                raise ValueError(
+                    f"static output {static!r} collides with the point clock "
+                    "offsets written to statistics files"
+                )
+            seconds.setflags(write=False)
+            self.static_vars[key] = {
+                "name": static,
+                "values": seconds,
+                "dim": "saved_points",
+                "coordinate": output,
+                "attrs": {
+                    "units": "s",
+                    "long_name": "offset of each point's local day clock from "
+                    "UTC (local = UTC + offset)",
+                },
+            }
+        self._clock_tensors = tensors
+        self._clock_fill = fill
+        self._kernel_clock = KernelClock(
+            ring=timeline.ring,
+            tables=MappingProxyType(tables),
+            uniform=frozenset(uniform),
+        )
 
     def _publish_launch(self) -> None:
         self.launch = StatisticsLaunch(
@@ -598,6 +946,11 @@ class StatisticsRuntime:
         published at its start time, so it needs one.
         """
 
+        if step is None and self._clock_state is not None:
+            raise ValueError(
+                "a statistics point_clock requires every step to come from "
+                "simulation_schedule"
+            )
         if step is None:
             if enabled and time is None:
                 raise ValueError(
@@ -610,6 +963,17 @@ class StatisticsRuntime:
         else:
             events = self._controller.resolve(step)
         self._step_flags = self.window_state.begin(events, sampling=enabled, time=time)
+        if self._clock_state is not None and events is not None:
+            timeline = self._clock_timeline
+            start = timeline.seconds_of(step.start, label="every model step start")
+            end = timeline.seconds_of(step.end, label="every model step end")
+            main = timeline.main_index(step.index)
+            self._clock_values = self._clock_state.begin(
+                start,
+                end,
+                sampling=self.window_state.sampling,
+                final=main is not None and main == timeline.num_main_steps - 1,
+            )
         if self.window_state.sampling:
             if self._step_flags & _INNER_FIRST:
                 self._accumulated_weight = 0.0
@@ -636,6 +1000,12 @@ class StatisticsRuntime:
             self._accumulated_weight,
             self._step_start_weight,
             float(self._window_weight),
+            None
+            if self._clock_state is None
+            else (
+                self._clock_state.snapshot_state(),
+                self._clock_windows.snapshot_state(),
+            ),
         )
 
     def restore(self, snapshot: tuple[Any, ...]) -> None:
@@ -645,10 +1015,15 @@ class StatisticsRuntime:
             self._accumulated_weight,
             self._step_start_weight,
             window_weight,
+            clock_state,
         ) = snapshot
         self._controller.restore_snapshot_state(controller_state)
         self.window_state.restore_snapshot_state(window_state)
         self._window_weight = np.float32(window_weight)
+        if self._clock_state is not None:
+            dates, windows = clock_state
+            self._clock_state.restore_snapshot_state(dates)
+            self._clock_windows.restore_snapshot_state(windows)
 
     def sample(self, *, first: bool, last: bool, weight: float) -> int:
         """Publish the controls of one host-issued sample; return its phase."""
@@ -787,6 +1162,8 @@ class StatisticsRuntime:
     ) -> tuple[tuple[Any, tuple[str, ...], bool, bool, float], ...] | None:
         """Settle and validate closing windows before rank-wide step commit."""
 
+        if self._clock_state is not None:
+            return self._prepare_clock_finish()
         state = self.window_state
         phase = state.settle_phase()
         if phase:
@@ -829,6 +1206,9 @@ class StatisticsRuntime:
 
         if not prepared:
             return
+        if self._clock_state is not None:
+            self._commit_clock_events(prepared)
+            return
         dirty = self.window_state.dirty
         for dt, keys, touches_inner, touches_outer, time_number in prepared:
             self._export_batch(dt, keys)
@@ -838,6 +1218,149 @@ class StatisticsRuntime:
             if touches_outer:
                 self._last_outer_time_number = time_number
         self._current_time_index += 1
+
+    def _start_local_windows(self) -> None:
+        """Open the local windows of a run from the schedule start."""
+
+        timeline = self._clock_timeline
+        inner_keys, outer_keys = self._clock_keys
+        self._clock_windows = LocalWindows(
+            self.windows,
+            timeline,
+            timeline.start_seconds,
+            inner_outputs=inner_keys,
+            outer_outputs=outer_keys,
+        )
+        variables = []
+        for name in self._variable_ops:
+            layout = self._statistics_layouts[name]
+            axis = int(layout.batched)
+            first = StoragePlan.output(name, self._variable_ops[name][0])
+            _axis, classes, _mean = self._clock_fill[first]
+            variables.append(
+                ClockVariable(
+                    name=name,
+                    axis=axis,
+                    classes=classes,
+                    rows=layout.actual_shape[axis],
+                    days=MappingProxyType(
+                        {
+                            Reduction(op): self._storage[StoragePlan.output(name, op)]
+                            for op in self._variable_ops[name]
+                        }
+                    ),
+                    outputs=tuple(
+                        (StoragePlan.output(name, item.spelling), item)
+                        for item in self._clock_operations[name]
+                    ),
+                )
+            )
+        self._clock_fold = LocalFold(
+            tuple(variables),
+            MappingProxyType(self._clock_outputs),
+            wide=self.device.type != "mps",
+        )
+
+    def _prepare_clock_finish(self) -> tuple[tuple[Any, ...], ...] | None:
+        """Close the begun step of a point clock: its completed local dates
+        and the window events they cause, with validated output times.
+
+        Host windows are single steps whose results nothing reads; nothing
+        here touches a tensor.
+        """
+
+        state = self.window_state
+        state.close()
+        state.dirty.clear()
+        dates = self._clock_state.close()
+        start = self._clock_state.start
+        if start is not None and start != self._clock_windows.run_start:
+            raise ValueError(
+                "a statistics point_clock run must start at the schedule start"
+            )
+        inner_keys, outer_keys = (frozenset(keys) for keys in self._clock_keys)
+        separate = bool(inner_keys and outer_keys)
+        last_inner = self._last_time_number
+        last_outer = self._last_outer_time_number
+        prepared: list[tuple[Any, ...]] = []
+        for date in dates:
+            for event in self._clock_windows.advance(date):
+                if not isinstance(event, Publish):
+                    prepared.append((event, False, False, None))
+                    continue
+                keys = frozenset(event.keys)
+                ordered = tuple(key for key in self._output_keys if key in keys)
+                if not ordered:
+                    continue
+                touches_inner = bool(keys & inner_keys) or not separate
+                touches_outer = separate and bool(keys & outer_keys)
+                previous = last_inner if touches_inner else last_outer
+                number = self._validate_next_time(
+                    event.label, last_time_number=previous
+                )
+                if touches_inner:
+                    last_inner = number
+                if touches_outer:
+                    last_outer = number
+                prepared.append(
+                    (
+                        Publish(
+                            event.label,
+                            ordered,
+                            event.inner_ok,
+                            event.inner_weights,
+                            event.outer_ok,
+                            event.outer_counts,
+                        ),
+                        touches_inner,
+                        touches_outer,
+                        number,
+                    )
+                )
+        return tuple(prepared) if prepared else None
+
+    def _commit_clock_events(self, prepared: tuple[tuple[Any, ...], ...]) -> None:
+        """Apply a committed step's local window events, once per date."""
+
+        fold = self._clock_fold
+        # Each local date publishing a record is one finalized window (as a
+        # step is without a point clock); a date's events start at its fold.
+        records = 0
+        counted = True
+        for event, touches_inner, touches_outer, number in prepared:
+            if isinstance(event, ResetInner):
+                fold.reset_inner()
+            elif isinstance(event, FoldDate):
+                fold.fold_date(event.date)
+                counted = False
+            elif isinstance(event, FoldInner):
+                fold.fold_inner(event)
+            else:
+                self._export_values(
+                    event.label, self._clock_export(fold.publish(event))
+                )
+                if not counted:
+                    records += 1
+                    counted = True
+                if touches_inner:
+                    self._last_time_number = number
+                if touches_outer:
+                    self._last_outer_time_number = number
+        self._current_time_index += records
+
+    def _clock_export(self, values: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
+        """Float64 records folded on the CPU, encoded for an MPS memory sink."""
+
+        if not self._clock_encoded:
+            return values
+        return {
+            key: (
+                EmulatedTensor.encode(value, self.sink.device)
+                if key in self._clock_encoded
+                else value
+            )
+            for key, value in values.items()
+        }
 
     def finish_step(self) -> None:
         """Close the begun step: settle a window without a closing sample,
@@ -863,6 +1386,14 @@ class StatisticsRuntime:
             CONTROL_PHASE: phase,
             CONTROL_MACRO_INDEX: index,
         }
+        if self._clock_timeline is not None:
+            values.update(
+                zip(
+                    CLOCK_CONTROLS,
+                    self._clock_values,
+                    strict=True,
+                )
+            )
         slots = self._control_host_slots
         if slots is None:
             for name, value in values.items():
@@ -890,8 +1421,11 @@ class StatisticsRuntime:
         return converted
 
     def accumulator(self, variable: str, operation: str) -> torch.Tensor:
-        """Return an ownership-isolated differentiable accumulator snapshot."""
-        return self._storage[StoragePlan.output(variable, operation)].clone(
+        """Return an ownership-isolated differentiable accumulator snapshot.
+
+        With a point clock it holds the output's last published record.
+        """
+        return self._output_tensor(StoragePlan.output(variable, operation)).clone(
             memory_format=torch.preserve_format,
         )
 
@@ -921,6 +1455,13 @@ class StatisticsRuntime:
         self._accumulated_weight = 0.0
         self._step_start_weight = 0.0
         self._window_weight = np.float32(0.0)
+        if self._clock_timeline is not None:
+            # In place: the records keep their addresses, but no longer hold
+            # the discarded run's last dates.
+            for record in self._clock_outputs.values():
+                record.fill_(float("nan") if record.dtype.is_floating_point else -1)
+            self._clock_state = PointClockState(self._clock_timeline)
+            self._start_local_windows()
 
     def _validate_next_time(
         self,
@@ -945,7 +1486,9 @@ class StatisticsRuntime:
         return value
 
     def _export_batch(self, dt: Any, keys: tuple[str, ...] | list[str]) -> None:
-        values = {key: self._storage[key] for key in keys}
+        self._export_values(dt, {key: self._storage[key] for key in keys})
+
+    def _export_values(self, dt: Any, values: Mapping[str, torch.Tensor]) -> None:
         if not self.in_memory:
             # The NetCDF writer exports logical values, never an encoded
             # tensor's hi/lo carrier; memory results may stay encoded on MPS.
@@ -958,6 +1501,11 @@ class StatisticsRuntime:
         self.sink.append(dt, values, status=ticket)
 
     def finalize_time_step(self, dt: Any) -> None:
+        if self._clock_timeline is not None:
+            raise RuntimeError(
+                "a statistics point_clock publishes its local dates itself; "
+                "finalize_time_step does not apply"
+            )
         time_number = self._validate_next_time(dt)
         dirty = self.window_state.dirty
         keys = [key for key in self._output_keys if key in dirty]
@@ -1170,9 +1718,12 @@ class StatisticsRuntime:
             variables=frozenset(self._variable_ops),
             layouts=MappingProxyType(dict(layouts)),
             storage=MappingProxyType(dict(self._storage)),
-            tensors=MappingProxyType({**self._tensor_registry, **topology}),
+            tensors=MappingProxyType(
+                {**self._tensor_registry, **topology, **self._clock_tensors}
+            ),
             symbol_names=MappingProxyType(dict(self._safe_name_cache)),
             control_dtype=self._statistics_control_dtype(),
+            clock=self._kernel_clock,
         )
         try:
             result = compile_statistics_program(
@@ -1247,7 +1798,13 @@ class StatisticsRuntime:
     def get_memory_usage(self) -> int:
         seen: set[int] = set()
         total = 0
-        for tensor in self._storage.values():
+        tensors = list(self._storage.values())
+        # A point clock's records and its host fold state count too.
+        tensors.extend(self._clock_outputs.values())
+        fold = self._clock_fold
+        if fold is not None:
+            tensors.extend(fold.tensors())
+        for tensor in tensors:
             if tensor.data_ptr() not in seen:
                 seen.add(tensor.data_ptr())
                 total += tensor.element_size() * tensor.numel()
@@ -1324,21 +1881,34 @@ class StatisticsRuntime:
         # Initialize single time step aggregation (generic)
         self._materialize_compilation(compilation)
 
+        self._clock_encoded = frozenset()
         if self.in_memory:
+            layouts = {
+                key: (
+                    self._logical_shape(key),
+                    saved_dtype(self._output_tensor(key).dtype, self.save_precision),
+                )
+                for key in self._output_keys
+            }
+            encoded = {
+                key
+                for key in self._output_keys
+                if getattr(self._output_tensor(key), "encoding", None) == "float32x2"
+            }
+            # A point clock's float64 records are plain CPU tensors: an MPS
+            # sink keeps them encoded like every float64 result there.
+            self._clock_encoded = frozenset(
+                key
+                for key, (_shape, dtype) in layouts.items()
+                if self._clock_timeline is not None
+                and torch.device(self.result_device).type == "mps"
+                and dtype == torch.float64
+                and key not in encoded
+            )
             self.sink = MemorySink(
-                {
-                    key: (
-                        tuple(self._storage[key].shape),
-                        saved_dtype(self._storage[key].dtype, self.save_precision),
-                    )
-                    for key in self._output_keys
-                },
+                layouts,
                 device=self.result_device,
-                encoded_outputs={
-                    key
-                    for key in self._output_keys
-                    if getattr(self._storage[key], "encoding", None) == "float32x2"
-                },
+                encoded_outputs=encoded | self._clock_encoded,
             )
             emit(
                 self,
@@ -1366,6 +1936,7 @@ class StatisticsRuntime:
             device=self.device,
             event_sink=self.event_sink,
             on_failure=self.on_write_failure,
+            utc_offset=self._clock_label,
         )
         self.sink = writer
         writer.start()

@@ -8,8 +8,9 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Mapping
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from typing import Annotated, Any, TypeAlias, cast
 
 import cftime
@@ -76,6 +77,65 @@ def timedelta_quotient(
             f"{interval_label}={interval!r}"
         )
     return quotient
+
+
+_DAY_MICROSECONDS = _SECONDS_PER_DAY * _MICROSECONDS_PER_SECOND
+
+
+def utc_offset_duration(value: Any, *, label: str = "utc_offset") -> timedelta:
+    """Return a fixed UTC offset as a duration, with ``local = utc + offset``.
+
+    A :class:`datetime.timezone` contributes its fixed offset; zones with
+    daylight saving time have no single offset and are rejected.  Offsets are
+    whole seconds strictly within one day, which covers every civil time zone
+    and day boundaries such as 08:00 local time.  Bare numbers are rejected
+    because their unit would be ambiguous.
+    """
+
+    if isinstance(value, timezone):
+        value = value.utcoffset(None)
+    if not isinstance(value, timedelta):
+        raise TypeError(
+            f"{label} must be a datetime.timedelta or a fixed datetime.timezone; "
+            f"got {type(value).__name__}"
+        )
+    microseconds = timedelta_microseconds(value)
+    if microseconds % _MICROSECONDS_PER_SECOND:
+        raise ValueError(f"{label} must be a whole number of seconds")
+    if abs(microseconds) >= _DAY_MICROSECONDS:
+        raise ValueError(f"{label} must lie strictly within one day")
+    return timedelta(microseconds=microseconds)
+
+
+def format_utc_offset(value: timedelta) -> str:
+    """``±HH:MM`` (``±HH:MM:SS`` with seconds) of a fixed UTC offset."""
+
+    seconds = timedelta_microseconds(value) // _MICROSECONDS_PER_SECOND
+    hours, rest = divmod(abs(seconds), 3600)
+    minutes, rest = divmod(rest, 60)
+    text = f"{'-' if seconds < 0 else '+'}{hours:02d}:{minutes:02d}"
+    return f"{text}:{rest:02d}" if rest else text
+
+
+def utc_offset_label(value: timedelta | str | None) -> str | None:
+    """The ``utc_offset`` file attribute of a clock offset (``"spatial"`` kept)."""
+
+    if value is None or isinstance(value, str):
+        return value
+    return format_utc_offset(value)
+
+
+def parse_utc_offset_label(label: str | None) -> timedelta | str | None:
+    """Invert :func:`utc_offset_label`: ``±HH:MM[:SS]``, ``"spatial"`` or ``None``."""
+
+    if label is None or label == "spatial":
+        return label
+    match = re.fullmatch(r"([+-])(\d{2}):(\d{2})(?::(\d{2}))?", label)
+    if match is None:
+        raise ValueError(f"unrecognized utc_offset attribute {label!r}")
+    sign, hours, minutes, seconds = match.groups()
+    value = timedelta(hours=int(hours), minutes=int(minutes), seconds=int(seconds or 0))
+    return utc_offset_duration(-value if sign == "-" else value)
 
 
 def canonical_calendar(calendar: str) -> str:

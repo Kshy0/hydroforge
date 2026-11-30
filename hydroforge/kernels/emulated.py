@@ -61,7 +61,8 @@ class EmulatedTensor(torch.Tensor):
 
     @classmethod
     def encode(cls, values: torch.Tensor, device):
-        bits = float32x2.encode(values.double().cpu(), device)
+        # To the CPU first: MPS tensors have no float64.
+        bits = float32x2.encode(values.cpu().double(), device)
         return cls(bits.view(torch.int64).squeeze(-1))
 
     def decode(self):

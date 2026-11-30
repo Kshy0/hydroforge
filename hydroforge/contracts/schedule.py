@@ -9,9 +9,9 @@
 from __future__ import annotations
 
 from datetime import timedelta
-from typing import Literal, Self, cast
+from typing import Annotated, Literal, Self, cast
 
-from pydantic import Field, PrivateAttr, model_validator
+from pydantic import AfterValidator, Field, PrivateAttr, model_validator
 
 from hydroforge.core.time import (
     DateLike,
@@ -21,10 +21,25 @@ from hydroforge.core.time import (
     require_date,
     timedelta_microseconds,
     timedelta_quotient,
+    utc_offset_duration,
 )
 from hydroforge.core.validation import HydroForgeModel
 
 SimulationPhase = Literal["spinup", "main"]
+
+
+def _clock_offset(value: timedelta | str | None) -> timedelta | str | None:
+    if isinstance(value, timedelta):
+        return utc_offset_duration(value, label="schedule utc_offset")
+    return value
+
+
+# The UTC offset of the clock a forcing dataset shifted its records to:
+# one duration, "spatial" when the offset varies by cell, None when the
+# schedule runs on the source's own clock.
+ClockOffset = Annotated[
+    timedelta | Literal["spatial"] | None, AfterValidator(_clock_offset)
+]
 
 
 class SimulationStep(HydroForgeModel):
@@ -129,7 +144,13 @@ class SpinupSchedule(HydroForgeModel):
 
 
 class SimulationSchedule(HydroForgeModel):
-    """Runtime-owned model call schedule with optional forcing spinup."""
+    """Runtime-owned model call schedule with optional forcing spinup.
+
+    ``utc_offset`` records that the forcing dataset this schedule came from
+    shifted its records to local time (``local = utc + offset``; ``"spatial"``
+    when the offset varies by cell).  Model times are then local times, and a
+    statistics plan must not shift its windows again.
+    """
 
     calendar: str | None = None
     regular_start: DateLike | None = None
@@ -138,6 +159,7 @@ class SimulationSchedule(HydroForgeModel):
     source_interval: timedelta | None = None
     spinup: SpinupSchedule | None = None
     explicit_steps: tuple[SimulationStep, ...] = ()
+    utc_offset: ClockOffset = None
     _compiled_reuse_count: int | None = PrivateAttr(default=None)
     _compiled_spinup_steps: int = PrivateAttr(default=0)
     _compiled_main_steps: int = PrivateAttr(default=0)
@@ -326,6 +348,7 @@ class SimulationSchedule(HydroForgeModel):
         spinup_source_count: int,
         step: timedelta,
         reuse_count: int,
+        utc_offset: timedelta | Literal["spatial"] | None = None,
     ) -> Self:
         """Subdivide a validated dataset source domain without revalidating it."""
 
@@ -337,6 +360,7 @@ class SimulationSchedule(HydroForgeModel):
             source_interval=source_interval,
             spinup=spinup,
             explicit_steps=(),
+            utc_offset=utc_offset,
         )
         schedule._compiled_reuse_count = reuse_count
         schedule._compiled_main_steps = source_count * reuse_count

@@ -47,7 +47,9 @@ from hydroforge.io.netcdf.encoding import netcdf_dtype_encoding
 from hydroforge.io.netcdf.encoding import saved_dtype as saved_dtype_of
 from hydroforge.io.netcdf.options import prepare_netcdf_variable_options
 from hydroforge.statistics.ir import StatisticsDeclaration, StatisticsProgram
-from hydroforge.statistics.phases import CONTROL_STATE
+from hydroforge.statistics.phases import RESERVED_CONTROLS
+from hydroforge.statistics.local_windows import local_window_plan
+from hydroforge.statistics.point_clock import PointClockTimeline
 from hydroforge.statistics.storage import StoragePlan, variable_slots
 from hydroforge.statistics.windows import (
     bind_statistics_plan_schedule,
@@ -836,7 +838,7 @@ class StatisticsDeclarationCompiler:
         for name, operations in self.grouped_operations.items():
             storage = variable_slots(name, operations, (), torch.float32)
             storage_names.update(slot.name for slot in storage)
-        reserved_collision = self.kernel_inputs.intersection(CONTROL_STATE)
+        reserved_collision = self.kernel_inputs.intersection(RESERVED_CONTROLS)
         if reserved_collision:
             raise ValueError(
                 f"statistics input names collide with reserved control state: {sorted(reserved_collision)}"
@@ -891,6 +893,8 @@ def _windows(declaration: ModelDeclaration) -> StatisticsPlan | None:
     configured = config.statistics_plan
     plan = StatisticsPlan() if configured is None else configured
     schedule = declaration.simulation_schedule
+    if schedule is None and plan.point_clock is not None:
+        raise ValueError("a statistics point_clock requires simulation_schedule")
     if schedule is None:
         if not (
             isinstance(plan.inner, EveryStep)
@@ -905,9 +909,48 @@ def _windows(declaration: ModelDeclaration) -> StatisticsPlan | None:
                 "whether the last outer window is complete"
             )
         return plan
+    if plan.point_clock is not None:
+        # The kernels fold every whole step into one local date per point;
+        # the timeline validates the schedule (whole seconds, steps of at
+        # most a day) and the runtime publishes dates instead of host
+        # windows, which are checked here on the run's local dates.
+        local_window_plan(plan, PointClockTimeline(plan.point_clock, schedule))
+        return plan
     plan = bind_statistics_plan_schedule(plan, schedule)
     validate_statistics_window_schedule(plan, schedule)
     return plan
+
+
+_POINT_CLOCK_REDUCTIONS = frozenset(
+    {
+        Reduction.MEAN,
+        Reduction.SUM,
+        Reduction.MAX,
+        Reduction.MIN,
+        Reduction.FIRST,
+        Reduction.LAST,
+    }
+)
+
+
+def _require_point_clock_operations(statistics: StatisticsDeclaration) -> None:
+    """A point clock builds local windows from local days: simple statistics
+    fold one of the day reductions, compound ones fold any of them."""
+
+    for name, operations in statistics.program.operations.items():
+        for operation in operations:
+            simple = operation.inner is None
+            reduction = operation.outer if simple else operation.inner
+            if (
+                reduction not in _POINT_CLOCK_REDUCTIONS
+                or simple
+                and (operation.stores_index or operation.k > 1)
+            ):
+                raise ValueError(
+                    f"statistics output {name!r} uses {operation.spelling!r}; a "
+                    "point_clock supports the simple statistics mean, sum, max, "
+                    "min, first and last and compound statistics over them"
+                )
 
 
 def plan_output(
@@ -919,6 +962,8 @@ def plan_output(
     windows = _windows(declaration)
     compiler = StatisticsDeclarationCompiler(selection, fields, config)
     statistics = None if windows is None else compiler.compile()
+    if windows is not None and windows.point_clock is not None:
+        _require_point_clock_operations(statistics)
     directory = None
     if config.dir is not None:
         directory = config.dir / config.experiment

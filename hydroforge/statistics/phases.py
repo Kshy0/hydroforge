@@ -133,7 +133,22 @@ CONTROL_LAYOUT: tuple[tuple[str, torch.dtype | None], ...] = (
     (CONTROL_PHASE, torch.int32),
 )
 # Control names share the statistics kernel state namespace.
+# A point clock's per-step scalars (see ``hydroforge.statistics.point_clock``),
+# appended after the controls above only when a plan has one: the host writes
+# the ring base, the step's doubled midpoint and the last sampled step's
+# doubled midpoint (seconds after the midpoint's UTC midnight) once per step.
+CONTROL_CLOCK_BASE = "__clock_base"
+CONTROL_CLOCK_MIDPOINT = "__clock_midpoint"
+CONTROL_CLOCK_PREVIOUS = "__clock_previous"
+CLOCK_CONTROL_LAYOUT: tuple[tuple[str, torch.dtype], ...] = (
+    (CONTROL_CLOCK_BASE, torch.int32),
+    (CONTROL_CLOCK_MIDPOINT, torch.int32),
+    (CONTROL_CLOCK_PREVIOUS, torch.int32),
+)
+CLOCK_CONTROLS = tuple(name for name, _dtype in CLOCK_CONTROL_LAYOUT)
 CONTROL_STATE = frozenset(name for name, _dtype in CONTROL_LAYOUT)
+# Names no model tensor may take: every control any program may bind.
+RESERVED_CONTROLS = CONTROL_STATE | frozenset(CLOCK_CONTROLS)
 # Scalars an aggregation kernel reads; ``__flags`` and ``__accum_weight``
 # feed only loop controls.
 KERNEL_CONTROLS = (

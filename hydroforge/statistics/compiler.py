@@ -28,6 +28,7 @@ from hydroforge.statistics.kernel_plan import (
 from hydroforge.statistics.lowering import StatisticsLowering, lower_statistics
 from hydroforge.statistics.metal_scatter import encoded_scatter
 from hydroforge.statistics.phases import (
+    CLOCK_CONTROLS,
     CONTROL_PHASE,
     KERNEL_CONTROLS,
     SAMPLE_PHASES,
@@ -162,6 +163,7 @@ def compile_statistics_program(
         **{name: tensor.numel() for name, tensor in context.storage.items()},
         **{name: tensor.numel() for name, tensor in context.tensors.items()},
         **dict.fromkeys(KERNEL_CONTROLS, 1),
+        **(dict.fromkeys(CLOCK_CONTROLS, 1) if context.clock is not None else {}),
     }
     compiled = compile_ir_program(
         dialect,

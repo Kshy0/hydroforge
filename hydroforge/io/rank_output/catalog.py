@@ -65,6 +65,8 @@ class RankCatalog:
     calendar: str
     times: tuple[DateLike, ...]
     time_values: np.ndarray
+    # The clock the run wrote its dates on (the files' ``utc_offset``).
+    utc_offset: str | None = None
 
 
 def _file_layout(
@@ -142,6 +144,7 @@ class _ScannedRank:
     saved_points: int
     coordinate: np.ndarray | None
     committed: tuple[int, ...]
+    utc_offset: str | None = None
 
 
 def _scan_rank(
@@ -158,9 +161,16 @@ def _scan_rank(
     first: tuple[RankLayout, int] | None = None
     coordinate = None
     committed: list[int] = []
+    clocks: set[str | None] = set()
     for path in paths:
         with files.open_netcdf(path) as dataset:
             header = RankFileHeader.read(dataset, path=path)
+            clocks.add(header.utc_offset)
+            if len(clocks) > 1:
+                raise ValueError(
+                    f"rank {rank} files were written on different clocks "
+                    f"(utc_offset {sorted(map(str, clocks))})"
+                )
             if first is None and header.rank != rank:
                 raise ValueError(
                     f"file name rank {rank} disagrees with contract rank {header.rank}"
@@ -196,6 +206,7 @@ def _scan_rank(
         saved_points=saved_points,
         coordinate=coordinate,
         committed=tuple(committed),
+        utc_offset=next(iter(clocks)),
     )
 
 
@@ -341,6 +352,11 @@ def scan_rank_files(
                 f"prefix of {years!r}"
             )
     for other in scanned[1:]:
+        if other.utc_offset != scanned[0].utc_offset:
+            raise ValueError(
+                f"rank {other.rank} output was written on clock "
+                f"{other.utc_offset!r}, rank 0 on {scanned[0].utc_offset!r}"
+            )
         for field in fields(RankLayout):
             left, right = getattr(other.layout, field.name), getattr(layout, field.name)
             if left != right:
@@ -407,4 +423,5 @@ def scan_rank_files(
         calendar=calendar,
         times=times,
         time_values=time_values,
+        utc_offset=scanned[0].utc_offset,
     )

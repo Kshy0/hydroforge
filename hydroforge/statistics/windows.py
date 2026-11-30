@@ -555,6 +555,7 @@ def bind_statistics_plan_schedule(
         inner=bind(plan.inner),
         outer=bind(plan.outer),
         partial_period=plan.partial_period,
+        point_clock=plan.point_clock,
     )
 
 

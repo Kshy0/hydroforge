@@ -28,7 +28,7 @@ from pydantic import (
 )
 
 from hydroforge.core.arrays import IdSelection, immutable_array
-from hydroforge.core.time import DateLike
+from hydroforge.core.time import DateLike, parse_utc_offset_label
 from hydroforge.core.validation import HydroForgeModel
 from hydroforge.data.datasets.base import ForcingDataset, SourceDirectory
 from hydroforge.data.datasets.keys import single_file_key
@@ -236,6 +236,12 @@ class ExportedDataset(ForcingDataset):
     _shift: np.ndarray | None = PrivateAttr(default=None)
     _shift_groups: list | None = PrivateAttr(default=None)
     _resident: _Resident | None = PrivateAttr(default=None)
+    _file_clock: timedelta | str | None = PrivateAttr(default=None)
+
+    def _clock_utc_offset(self) -> timedelta | str | None:
+        """The local clock the files were exported on (their ``utc_offset``)."""
+
+        return self._file_clock
 
     def _compile_plan(self, domain: TemporalDomain) -> DatasetPlan:
         if (self.window_length is None) != (self.window_starts is None):
@@ -258,6 +264,12 @@ class ExportedDataset(ForcingDataset):
             storage_offset=timedelta(0),
             inspect_variable=points.inspect,
         )
+        if len(scan.clocks) > 1:
+            raise ValueError(
+                f"{self.var_name!r} files were written on different clocks "
+                f"(utc_offset {sorted(map(str, scan.clocks))})"
+            )
+        self._file_clock = parse_utc_offset_label(next(iter(scan.clocks), None))
         plan = self._planned(
             domain,
             storage_chunk_len(

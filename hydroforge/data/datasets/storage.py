@@ -13,7 +13,7 @@ finish reads with the same aggregation, unit-factor and narrowing rule.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import timedelta
 from functools import partial
@@ -175,12 +175,18 @@ def concatenate_reads(blocks: list[np.ndarray]) -> np.ndarray:
     return np.concatenate(blocks, axis=0)
 
 
-def _storage_times(domain: TemporalDomain, offset: timedelta) -> list[DateLike]:
-    """Distinct storage times of the spin-up and main samples, in read order."""
+def _storage_times(
+    domain: TemporalDomain, offset: timedelta | Sequence[timedelta]
+) -> list[DateLike]:
+    """Distinct storage times of the spin-up and main samples, in read order.
 
-    times = dict.fromkeys(
-        time + offset for time in (*domain.spinup_times(), *domain.times())
-    )
+    Several offsets (cells shifted by different UTC offsets) read every
+    sample at each of them.
+    """
+
+    offsets = (offset,) if isinstance(offset, timedelta) else tuple(offset)
+    samples = (*domain.spinup_times(), *domain.times())
+    times = dict.fromkeys(time + shift for shift in offsets for time in samples)
     return list(times)
 
 
@@ -190,8 +196,9 @@ def scan_storage(
     layout: StorageLayout,
     inspection: FileInspection,
     *,
-    storage_offset: timedelta,
+    storage_offset: timedelta | Sequence[timedelta],
     inspect_variable: Callable[[Any, Path], None],
+    resolve_offsets: Callable[[timedelta], Sequence[timedelta]] | None = None,
 ) -> tuple[TimelineScan, TemporalDomain]:
     """Bind the domain to the storage calendar and scan the files it needs.
 
@@ -199,6 +206,10 @@ def scan_storage(
     first existing file; a declared calendar must match it, where standard and
     proleptic Gregorian match each other after 1582-10-15.  With time
     aggregation each output time needs the records of its interval.
+
+    ``resolve_offsets`` receives the source record interval, probed from the
+    files ``storage_offset`` locates, and returns the storage offsets the scan
+    then reads (UTC offsets aligned to the record grid).
     """
 
     windows = getattr(dataset, "window_starts", None)
@@ -245,6 +256,16 @@ def scan_storage(
         inspect_variable=inspect_variable,
         reference=domain.start,
     )
+    if resolve_offsets is not None:
+        interval = scan.probe_interval(required, support_width=width)
+        required = _storage_times(domain, resolve_offsets(interval))
+        scan.scan(required, support_width=width)
+        if width is not None and scan.source_interval != interval:
+            raise ValueError(
+                f"source records are {scan.source_interval} apart, but the "
+                f"first files read hold records {interval} apart"
+            )
+        return scan, domain
     scan.scan(required, support_width=width)
     return scan, domain
 
