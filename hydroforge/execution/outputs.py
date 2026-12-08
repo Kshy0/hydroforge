@@ -158,6 +158,7 @@ class _StatisticsBinder:
             world_size=plan.spatial_world_size,
             num_workers=config.workers,
             output_split_by_year=config.split_by_year,
+            output_staging_dir=config.staging_dir,
             ensemble_size=(
                 1 if plan.local_ensemble_size is None else plan.local_ensemble_size
             ),

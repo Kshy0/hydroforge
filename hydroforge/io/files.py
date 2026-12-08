@@ -11,6 +11,7 @@ from __future__ import annotations
 import os
 import secrets
 import stat
+import tempfile
 from collections import OrderedDict
 from collections.abc import Iterable, Iterator, Mapping
 from contextlib import contextmanager
@@ -317,6 +318,78 @@ def fsync_directory(path: str | Path) -> None:
         os.fsync(descriptor)
     finally:
         os.close(descriptor)
+
+
+# Filesystems shared over a network: per-batch syncs and metadata cost the
+# most there, and a node-local staging directory (OutputConfig.staging_dir)
+# avoids them.
+SHARED_FILESYSTEMS = frozenset(
+    {
+        "lustre",
+        "nfs",
+        "nfs4",
+        "gpfs",
+        "beegfs",
+        "cifs",
+        "smb3",
+        "ceph",
+        "fuse.glusterfs",
+        "panfs",
+        "wekafs",
+    }
+)
+
+
+def filesystem_type(path: str | Path, mounts: str | None = None) -> str | None:
+    """The type of the filesystem holding ``path`` (Linux mount table), or
+    ``None`` where it cannot be read.
+
+    ``path`` need not exist: its deepest existing ancestor decides.
+    ``mounts`` replaces the text of ``/proc/self/mounts``.
+    """
+
+    if mounts is None:
+        try:
+            mounts = Path("/proc/self/mounts").read_text()
+        except OSError:
+            return None
+    probe = Path(path).expanduser().absolute()
+    while not probe.exists() and probe != probe.parent:
+        probe = probe.parent
+    target = str(probe.resolve())
+    best, kind = -1, None
+    for line in mounts.splitlines():
+        fields = line.split()
+        if len(fields) < 3:
+            continue
+        # Spaces in mount points are octal-escaped.
+        point = fields[1].replace("\\040", " ")
+        prefix = point.rstrip("/") + "/"
+        if (target == point or target.startswith(prefix)) and len(point) > best:
+            best, kind = len(point), fields[2]
+    return kind
+
+
+def output_staging_dir(
+    output_dir: str | Path, mounts: str | None = None
+) -> Path | None:
+    """A staging directory for ``OutputConfig.staging_dir``, or ``None``.
+
+    The node's temporary directory (``tempfile.gettempdir()``) when
+    ``output_dir`` lies on a shared network filesystem (Lustre, NFS, GPFS,
+    ...) and the temporary directory is a local disk; ``None`` (write into
+    ``output_dir`` directly) otherwise, including a temporary directory that
+    is itself shared or in memory (tmpfs) and systems without a readable
+    mount table.
+    """
+
+    if filesystem_type(output_dir, mounts) not in SHARED_FILESYSTEMS:
+        return None
+    local = Path(tempfile.gettempdir())
+    kind = filesystem_type(local, mounts)
+    if kind is None or kind == "tmpfs" or kind in SHARED_FILESYSTEMS:
+        return None
+    return local
 
 
 def publish_file(temporary: Path, target: Path) -> None:

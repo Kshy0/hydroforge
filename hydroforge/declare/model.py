@@ -22,6 +22,7 @@ from pydantic import (
     InstanceOf,
     PrivateAttr,
     TypeAdapter,
+    ValidationInfo,
     field_validator,
     model_validator,
 )
@@ -382,6 +383,22 @@ class OutputConfig(HydroForgeModel):
         strict=True,
         description="Whether to split output files by year",
     )
+    staging_dir: Path | None = Field(
+        default=None,
+        strict=False,
+        description=(
+            "Node-local directory (e.g. /tmp) where each process appends its "
+            "NetCDF output files without a sync per batch, publishing each "
+            "into dir atomically at a year rollover and at close. A new file "
+            "still replaces an earlier run's file in dir, empty, when it is "
+            "created. Checkpoints do not publish: until the next publish a "
+            "file's rows exist only here, so a lost node or a crash loses "
+            "them, and dir does not show a running year. It must hold a year "
+            "of the process's output (a full disk fails the run). None writes "
+            "into dir directly; it has no effect when no NetCDF file is "
+            "written."
+        ),
+    )
     sink: Literal["netcdf", "memory"] = Field(
         default="netcdf",
         description=(
@@ -414,13 +431,13 @@ class OutputConfig(HydroForgeModel):
         ),
     )
 
-    @field_validator("dir", mode="before")
+    @field_validator("dir", "staging_dir", mode="before")
     @classmethod
-    def _reject_empty_dir(cls, value: Any) -> Any:
+    def _reject_empty_dir(cls, value: Any, info: ValidationInfo) -> Any:
         """Keep lax path coercion without mapping ``""`` to the cwd."""
 
         if isinstance(value, str) and not value:
-            raise ValueError("dir must not be an empty string")
+            raise ValueError(f"{info.field_name} must not be an empty string")
         return value
 
     @field_validator("experiment", mode="before")

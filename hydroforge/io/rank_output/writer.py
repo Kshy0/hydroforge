@@ -17,7 +17,7 @@ import sys
 import tempfile
 from collections import OrderedDict, deque
 from collections.abc import Callable, Iterable, Mapping
-from concurrent.futures import Future, ProcessPoolExecutor
+from concurrent.futures import Future, ProcessPoolExecutor, ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import datetime
 from functools import cache, partial
@@ -90,6 +90,7 @@ class NetCDFWriteRequest:
     output_path: Path
     times: tuple[Any, ...]
     chunk_cache: int | None = None
+    defer_sync: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -104,6 +105,7 @@ class _SlotWrite:
     dtype: str
     times: tuple[Any, ...]
     chunk_cache: int | None = None
+    defer_sync: bool = False
 
     def __post_init__(self) -> None:
         if (
@@ -125,7 +127,12 @@ class _SlotWrite:
             offset=self.offset,
         )
         return NetCDFWriteRequest(
-            self.variable, data, self.output_path, self.times, self.chunk_cache
+            self.variable,
+            data,
+            self.output_path,
+            self.times,
+            self.chunk_cache,
+            self.defer_sync,
         )
 
 
@@ -309,6 +316,147 @@ def _close_worker_netcdf_paths(paths: tuple[Path, ...]) -> None:
     _WORKER_HANDLES.release(paths)
 
 
+def _publish_staged_file(
+    staged_path: Path,
+    final_path: Path,
+    *,
+    unlink_source: bool,
+    mode: int | None = None,
+) -> None:
+    """Atomically publish one staged NetCDF file into its final directory."""
+
+    final_dir = final_path.parent
+    final_dir.mkdir(parents=True, exist_ok=True)
+    if unlink_source:
+        try:
+            if staged_path.stat().st_dev == final_dir.stat().st_dev:
+                if mode is not None:
+                    staged_path.chmod(mode)
+                fsync_file(staged_path)
+                os.replace(staged_path, final_path)
+                return
+        except OSError:
+            pass
+    tmp_path = final_dir / f".hydroforge-publish-{uuid4().hex}.tmp"
+    try:
+        # copyfile uses the kernel's copy_file_range/sendfile where it can.
+        shutil.copyfile(staged_path, tmp_path)
+        if mode is not None:
+            tmp_path.chmod(mode)
+        fsync_file(tmp_path)
+        os.replace(tmp_path, final_path)
+    except BaseException:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+    if unlink_source:
+        staged_path.unlink(missing_ok=True)
+
+
+def _install_copies(items: tuple[tuple[Path, Path], ...]) -> None:
+    """Copy each ``(source, target)`` over its target, all or none.
+
+    Every copy is written and synced beside its target first; only then do
+    the renames run, so a failed copy leaves every target as it was.
+    """
+
+    copies: list[tuple[Path, Path]] = []
+    try:
+        for source, target in items:
+            tmp_path = target.parent / f".hydroforge-publish-{uuid4().hex}.tmp"
+            copies.append((tmp_path, target))
+            shutil.copyfile(source, tmp_path)
+            tmp_path.chmod(stat.S_IMODE(source.stat().st_mode))
+            fsync_file(tmp_path)
+        for tmp_path, target in copies:
+            os.replace(tmp_path, target)
+    except BaseException:
+        for tmp_path, _target in copies:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+        raise
+    for directory in sorted({target.parent for _source, target in items}):
+        fsync_directory(directory)
+
+
+def _publish_staged_files(
+    items: tuple[tuple[Path, Path, int | None], ...],
+    *,
+    unlink_source: bool,
+    executor: ThreadPoolExecutor | None = None,
+) -> None:
+    """Atomically publish a batch of staged files and fsync each destination dir."""
+
+    if not items:
+        return
+    published_dirs: set[Path] = set()
+    failures: list[BaseException] = []
+    if executor is not None and len(items) > 1:
+        futs = [
+            (
+                final_path.parent,
+                executor.submit(
+                    _publish_staged_file,
+                    staged_path,
+                    final_path,
+                    unlink_source=unlink_source,
+                    mode=mode,
+                ),
+            )
+            for staged_path, final_path, mode in items
+        ]
+        for parent, fut in futs:
+            try:
+                fut.result()
+                published_dirs.add(parent)
+            except BaseException as error:
+                failures.append(error)
+    else:
+        for staged_path, final_path, mode in items:
+            try:
+                _publish_staged_file(
+                    staged_path,
+                    final_path,
+                    unlink_source=unlink_source,
+                    mode=mode,
+                )
+                published_dirs.add(final_path.parent)
+            except BaseException as error:
+                failures.append(error)
+    for directory in sorted(published_dirs):
+        try:
+            fsync_directory(directory)
+        except BaseException as error:
+            failures.append(error)
+    if len(failures) == 1:
+        raise failures[0]
+    if failures:
+        raise ResourceCleanupError("NetCDF staged output publish", failures)
+
+
+def _publish_after_close(
+    close_future: Future[Any] | None,
+    staged_path: Path,
+    final_path: Path,
+    mode: int | None,
+) -> None:
+    """Wait for the worker to close ``staged_path``, then atomically publish it."""
+
+    if close_future is not None:
+        close_future.result()
+    _publish_staged_file(
+        staged_path,
+        final_path,
+        unlink_source=True,
+        mode=mode,
+    )
+    fsync_directory(final_path.parent)
+
+
 def _find_data_variable(ncfile: nc.Dataset, var_name: str) -> str:
     """Locate the target data variable inside an open NetCDF dataset."""
     safe = sanitize_symbol(var_name)
@@ -425,10 +573,13 @@ def _append_netcdf_request(
     committed_len = current_len + len(request.times)
     variable[current_len:committed_len, ...] = request.data
     time_var[current_len:committed_len] = numeric_times
-    ncfile.sync()
-    ncfile.setncattr(COMMITTED_STEPS_ATTR, committed_len)
-    ncfile.sync()
-    _wsl_drop_cache(request.output_path)
+    if request.defer_sync:
+        ncfile.setncattr(COMMITTED_STEPS_ATTR, committed_len)
+    else:
+        ncfile.sync()
+        ncfile.setncattr(COMMITTED_STEPS_ATTR, committed_len)
+        ncfile.sync()
+        _wsl_drop_cache(request.output_path)
     return request.variable, committed_len - 1
 
 
@@ -528,8 +679,7 @@ def _create_output_files(
                     sv_values.dtype,
                 )
                 sv_var = ncfile.createVariable(
-                    # A spec may name its file variable apart from its key.
-                    sv_spec.get("name", sv_name),
+                    sv_name,
                     storage_dtype,
                     (sv_dim,),
                 )
@@ -640,9 +790,25 @@ class RankOutputWriter:
         run_id: str | None = None,
         on_failure: Callable[[BaseException], None] | None = None,
         utc_offset: str | None = None,
+        staging_dir: Path | None = None,
     ) -> None:
         self.output_dir = output_dir
         self.utc_offset = utc_offset
+        # OutputConfig.staging_dir: append locally, publish at rollover/close.
+        staging_base = None if staging_dir is None else Path(staging_dir).expanduser()
+        if (
+            staging_base is not None
+            and os.path.lexists(staging_base)
+            and not staging_base.is_dir()
+        ):
+            raise NotADirectoryError(
+                f"output staging_dir is not a directory: {staging_base}"
+            )
+        self._staging_base: Path | None = staging_base
+        self._staging_dir: Path | None = None
+        self._staged_targets: dict[Path, tuple[Path, int | None]] = {}
+        self._publish_executor: ThreadPoolExecutor | None = None
+        self._pending_publishes: list[Future[Any]] = []
         self.rank = rank
         self.world_size = world_size
         self.ensemble_member_ids = ensemble_member_ids
@@ -775,14 +941,154 @@ class RankOutputWriter:
             logger.warning("could not start the Blosc capability probe early")
 
     def sync_appended_files(self) -> None:
-        """Fsync every file appended since the last durability boundary."""
+        """Fsync every file appended since the last durability boundary.
 
+        Staged files are not synced: they live in the local staging
+        directory, and they become durable when they are published at a year
+        rollover or at ``close()``. Copying them out at every boundary would
+        cost a whole file per checkpoint.
+        """
+
+        paths = sorted(
+            path for path in self._unsynced_paths if path not in self._staged_targets
+        )
         with cleanup_on_exit(
             "NetCDF output fsync",
-            tuple(partial(fsync_file, path) for path in sorted(self._unsynced_paths)),
+            tuple(partial(fsync_file, path) for path in paths),
         ):
             pass
         self._unsynced_paths.clear()
+
+    def _ensure_staging_dir(self) -> Path:
+        assert self._staging_base is not None
+        if self._staging_dir is None:
+            self._staging_base.mkdir(parents=True, exist_ok=True)
+            self._staging_dir = Path(
+                tempfile.mkdtemp(
+                    prefix=f".hydroforge-stage-r{self.rank}-",
+                    dir=self._staging_base,
+                )
+            )
+        return self._staging_dir
+
+    def _ensure_publish_executor(self) -> ThreadPoolExecutor:
+        if self._publish_executor is None:
+            max_workers = min(4, max(2, len(self._all_streams())))
+            self._publish_executor = ThreadPoolExecutor(
+                max_workers=max_workers,
+                thread_name_prefix="hf-stage-pub",
+            )
+        return self._publish_executor
+
+    def _publish_rolling_staged(
+        self,
+        rolling: Iterable[str],
+        close_futures: Mapping[int, Future[Any]],
+    ) -> None:
+        """Publish closed rolled-year staged files asynchronously off worker threads."""
+
+        if self._staging_dir is None:
+            return
+        items: list[tuple[Future[Any] | None, Path, Path, int | None]] = []
+        for name in rolling:
+            for stream in self._streams[name]:
+                if stream.path is None:
+                    continue
+                target = self._staged_targets.pop(stream.path, None)
+                if target is None:
+                    continue
+                self._unsynced_paths.discard(stream.path)
+                close_fut = (
+                    None if stream.worker is None else close_futures.get(stream.worker)
+                )
+                items.append((close_fut, stream.path, target[0], target[1]))
+        if not items:
+            return
+        executor = self._ensure_publish_executor()
+        failures: list[BaseException] = []
+        for close_fut, staged_path, final_path, mode in items:
+            try:
+                fut = executor.submit(
+                    _publish_after_close, close_fut, staged_path, final_path, mode
+                )
+            except BaseException as error:
+                failures.append(error)
+                continue
+            self._pending_publishes.append(fut)
+        self._latch_failures("NetCDF rolling staged publish", failures)
+
+    def _drain_publishes(self, *, only_done: bool = False) -> list[BaseException]:
+        """Collect completed (or all) background staged-file publish futures."""
+
+        if not self._pending_publishes:
+            return []
+        failures: list[BaseException] = []
+        remaining: list[Future[Any]] = []
+        pending, self._pending_publishes = self._pending_publishes, []
+        for index, fut in enumerate(pending):
+            if only_done and not fut.done():
+                remaining.append(fut)
+                continue
+            try:
+                fut.result()
+            except Exception as error:
+                failures.append(error)
+            except BaseException:
+                self._pending_publishes[:0] = [*remaining, *pending[index:]]
+                raise
+        self._pending_publishes = remaining
+        return failures
+
+    def _finalize_staging(self) -> None:
+        """Publish all remaining staged files in parallel and remove staging dir."""
+
+        if self._staging_dir is None:
+            if self._publish_executor is not None:
+                self._publish_executor.shutdown(wait=True)
+                self._publish_executor = None
+            return
+        # A staged file that vanished (a cleaned /tmp, a lost node) fails its
+        # publish with the path; the others are still published.
+        remaining = tuple(
+            (staged_path, final_path, mode)
+            for staged_path, (final_path, mode) in sorted(self._staged_targets.items())
+        )
+        published_ok = False
+        try:
+            if remaining:
+                executor = (
+                    self._ensure_publish_executor() if len(remaining) > 1 else None
+                )
+                _publish_staged_files(
+                    remaining,
+                    unlink_source=True,
+                    executor=executor,
+                )
+            for staged_path, _final_path, _mode in remaining:
+                self._staged_targets.pop(staged_path, None)
+                self._unsynced_paths.discard(staged_path)
+            self._staged_targets.clear()
+            published_ok = True
+        finally:
+            if self._publish_executor is not None:
+                pub_exec, self._publish_executor = self._publish_executor, None
+                pub_exec.shutdown(wait=True)
+            if published_ok and not any(self._staging_dir.iterdir()):
+                staging_dir, self._staging_dir = self._staging_dir, None
+                try:
+                    shutil.rmtree(staging_dir)
+                except FileNotFoundError:
+                    pass
+                except Exception:
+                    logger.exception(
+                        "failed to remove NetCDF output staging directory %s",
+                        staging_dir,
+                    )
+            elif self._staging_dir is not None:
+                logger.warning(
+                    "preserving NetCDF output staging directory with unfinalized files: %s",
+                    self._staging_dir,
+                )
 
     def _emit_event(self, event: ModelEvent) -> None:
         """Keep observability failures outside the output transaction."""
@@ -907,10 +1213,35 @@ class RankOutputWriter:
 
         output_dir = Path(self.output_dir)
         output_dir.mkdir(parents=True, exist_ok=True)
+        use_staging = self._staging_base is not None
+        preserved_modes: dict[Path, int] = {}
+        for expected in planned_by_variable.values():
+            for final_path in expected:
+                if (
+                    os.path.lexists(final_path)
+                    and final_path.is_dir()
+                    and not final_path.is_symlink()
+                ):
+                    raise IsADirectoryError(
+                        f"NetCDF output path is a directory: {final_path}"
+                    )
+                if os.path.lexists(final_path) and not final_path.is_symlink():
+                    preserved_modes[final_path] = (
+                        stat.S_IMODE(final_path.stat().st_mode) | stat.S_IWUSR
+                    )
+        active_dir = self._ensure_staging_dir() if use_staging else output_dir
+        install_by_variable: dict[str, tuple[Path, ...]] = (
+            {
+                out_name: tuple(active_dir / final_path.name for final_path in expected)
+                for out_name, expected in planned_by_variable.items()
+            }
+            if use_staging
+            else planned_by_variable
+        )
         stage_root = Path(
             tempfile.mkdtemp(
                 prefix=".hydroforge-output-",
-                dir=output_dir,
+                dir=active_dir,
             )
         )
         stage_output = stage_root / "new"
@@ -922,7 +1253,7 @@ class RankOutputWriter:
             backup_dir.mkdir()
             for out_name in selected:
                 schema = self._netcdf_schemas[out_name]
-                expected = planned_by_variable[out_name]
+                expected = install_by_variable[out_name]
                 coordinate = schema.output_coordinate
                 _create_output_files(
                     stage_output,
@@ -938,7 +1269,7 @@ class RankOutputWriter:
                     ensemble_member_ids=self.ensemble_member_ids,
                 )
                 expected_staged = [
-                    stage_output / final_path.name for final_path in expected
+                    stage_output / target_path.name for target_path in expected
                 ]
                 if any(not path.is_file() for path in expected_staged):
                     raise RuntimeError(
@@ -946,20 +1277,23 @@ class RankOutputWriter:
                         "materialize every staged file"
                     )
                 moves.extend(zip(expected_staged, expected, strict=True))
-            for _source, target in moves:
-                if (
-                    os.path.lexists(target)
-                    and target.is_dir()
-                    and not target.is_symlink()
-                ):
-                    raise IsADirectoryError(
-                        f"NetCDF output path is a directory: {target}"
-                    )
             for source, target in moves:
-                if os.path.lexists(target) and not target.is_symlink():
+                final_target = output_dir / target.name if use_staging else target
+                mode = preserved_modes.get(final_target)
+                if mode is not None:
                     # Keep the old permissions, but the run appends to the
                     # new file: a read-only predecessor must not lock it.
-                    source.chmod(stat.S_IMODE(target.stat().st_mode) | stat.S_IWUSR)
+                    source.chmod(mode)
+            if use_staging:
+                # As in a direct run, this run's new (empty) files replace an
+                # earlier run's outputs now, not at the first publish: a run
+                # that stops before publishing must not leave the old rows
+                # looking like its own.
+                _install_copies(
+                    tuple(
+                        (source, output_dir / target.name) for source, target in moves
+                    )
+                )
 
             backups: list[tuple[Path, Path]] = []
             installed: list[Path] = []
@@ -971,7 +1305,7 @@ class RankOutputWriter:
                         backups.append((target, backup))
                     os.replace(source, target)
                     installed.append(target)
-                fsync_directory(output_dir)
+                fsync_directory(active_dir)
             except BaseException as primary:
                 rollback_failures: list[BaseException] = []
                 for target in reversed(installed):
@@ -1009,21 +1343,33 @@ class RankOutputWriter:
         # non-I/O section, then report telemetry on a best-effort basis.
         for out_name in selected:
             streams = self._streams[out_name]
-            for stream, path in zip(
-                streams, planned_by_variable[out_name], strict=True
+            for stream, active_path, final_path in zip(
+                streams,
+                install_by_variable[out_name],
+                planned_by_variable[out_name],
+                strict=True,
             ):
-                stream.path = path
+                stream.path = active_path
+                if use_staging:
+                    self._staged_targets[active_path] = (
+                        final_path,
+                        preserved_modes.get(final_path),
+                    )
         self._files_created = True
 
         for event in batch_events:
             self._emit_event(event)
-        for _source, path in moves:
+        for _source, target_path in moves:
+            final_path = output_dir / target_path.name if use_staging else target_path
+            fields = {"path": str(final_path)}
+            if use_staging:
+                fields["staging_path"] = str(target_path)
             self._emit_event(
                 ModelEvent(
                     level="info",
                     name="output.file_created",
                     message="Created NetCDF file",
-                    fields={"path": str(path)},
+                    fields=fields,
                 )
             )
         self._emit_event(
@@ -1065,6 +1411,7 @@ class RankOutputWriter:
                         layout.dtype.str,
                         tuple(stream.times[slot]),
                         stream.chunk_cache,
+                        stream.path in self._staged_targets,
                     )
                 )
                 counts.append((stream.key, stop - start))
@@ -1424,22 +1771,25 @@ class RankOutputWriter:
         if slots:
             self._submit(slots)
 
-    def _release_worker_files(self, paths: tuple[Path, ...]) -> None:
+    def _release_worker_files(self, paths: tuple[Path, ...]) -> dict[int, Future[Any]]:
         """Close completed files in every worker after their queued appends."""
 
         failures: list[BaseException] = []
+        close_futures: dict[int, Future[Any]] = {}
         try:
             self._local_handles.release(paths)
         except BaseException as error:
             failures.append(error)
-        for executor in self._write_executors:
+        for worker, executor in enumerate(self._write_executors):
             try:
                 future = executor.submit(_close_worker_netcdf_paths, paths)
             except BaseException as error:
                 failures.append(error)
                 continue
+            close_futures[worker] = future
             self._pending_writes.append(PendingNetCDFWrite((), future))
         self._latch_failures("NetCDF worker file release", failures)
+        return close_futures
 
     def _wait_for(
         self,
@@ -1492,6 +1842,7 @@ class RankOutputWriter:
             except Exception as error:
                 failures.append(error)
         self._pending_writes = remaining
+        failures.extend(self._drain_publishes(only_done=True))
         if failures:
             self._latch_failures(
                 "completed NetCDF background writes",
@@ -1517,9 +1868,11 @@ class RankOutputWriter:
                 # Interrupted: the unobserved appends stay tracked.
                 self._pending_writes[:0] = pending[index:]
                 raise
+        failures.extend(self._drain_publishes(only_done=False))
         if not failures:
             # Workers have synced HDF5 buffers and committed-step markers to
-            # the OS; fsync makes those committed rows survive a crash.
+            # the OS; fsync makes those committed rows survive a crash. Staged
+            # files stay open and local until a rollover or close publishes them.
             try:
                 self.sync_appended_files()
             except Exception as error:
@@ -1569,13 +1922,14 @@ class RankOutputWriter:
                 for stream in rolling_streams:
                     if 0 < stream.rows < stream.slots.batch:
                         stream.rows = stream.slots.batch
-                self._release_worker_files(
+                close_futures = self._release_worker_files(
                     tuple(
                         stream.path
                         for name in rolling
                         for stream in self._streams[name]
                     )
                 )
+                self._publish_rolling_staged(rolling, close_futures)
             to_create = (*first_time, *rolling)
             if to_create:
                 self._create_netcdf_files(year=dt.year, variables=to_create)
@@ -1714,7 +2068,13 @@ class RankOutputWriter:
             self._local_handles.close()
         except BaseException as error:
             failures.append(error)
-        # Every process has closed its handles; make the appended rows durable.
+        failures.extend(self._drain_publishes(only_done=False))
+        # Every process has closed its handles; publish staged files and make
+        # every appended file durable.
+        try:
+            self._finalize_staging()
+        except BaseException as error:
+            failures.append(error)
         try:
             self.sync_appended_files()
         except BaseException as error:

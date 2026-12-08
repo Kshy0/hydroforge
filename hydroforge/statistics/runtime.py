@@ -197,6 +197,8 @@ class StatisticsRuntime:
     num_workers: int = 4
     save_kernels: bool = False
     output_split_by_year: bool = False
+    # OutputConfig.staging_dir: node-local directory NetCDF files append in.
+    output_staging_dir: Path | None = None
     ensemble_size: int = 1
     ensemble_member_ids: tuple[int, ...] | None = None
     max_pending_steps: int = 200
@@ -1937,6 +1939,7 @@ class StatisticsRuntime:
             event_sink=self.event_sink,
             on_failure=self.on_write_failure,
             utc_offset=self._clock_label,
+            staging_dir=self.output_staging_dir,
         )
         self.sink = writer
         writer.start()

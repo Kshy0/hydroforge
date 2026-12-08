@@ -26,7 +26,10 @@ rank gathers alike (:class:`~hydroforge.parallel.symmetric.RankFacts`):
 
 ``peer`` and ``nvshmem`` serve a minimum, maximum or sum of at most
 :data:`CAPACITY` values; every rank reduces in rank order, so all hold the
-same bits. A request no transport serves, a reduction to one destination,
+same bits. On every transport a NaN wins a floating minimum or maximum:
+``nccl`` reduces order-preserving integer keys
+(:mod:`hydroforge.parallel.ordered`), which ``ordered.cu`` encodes and
+decodes in place around the collective on ``cuda``. A request no transport serves, a reduction to one destination,
 temporaries and other devices keep the process-group path.
 ``HYDROFORGE_REDUCE_TRANSPORT`` names one transport (``auto``, ``peer``,
 ``nvshmem``, ``nccl``) or ``process_group`` to keep every collective on the
@@ -48,8 +51,10 @@ from hydroforge.kernels.cuda import (
     CudaKernel,
     CudaLaunch,
     CudaSource,
+    blocks,
     ctype,
     int32,
+    int64,
     pointer,
 )
 from hydroforge.kernels.registry import BackendRegistry
@@ -70,6 +75,8 @@ TRANSPORTS = ("peer", "nvshmem", "nccl")
 """All-reduce transports, fastest first."""
 
 _OPS = {"min": 0, "max": 1, "sum": 2}
+# Floats ``ordered.cu`` keys in place: element dtype -> its integer view.
+_ORDERED_KEYS = {torch.float32: torch.int32, torch.float64: torch.int64}
 
 _SPEC = KernelSpec(
     name="peer_all_reduce",
@@ -352,15 +359,53 @@ def _nccl_all_reduce(group: Any) -> BackendRegistry:
 
     import torch.distributed as dist
 
+    from hydroforge.parallel.ordered import ordered_keys_, restore_ordered_
+
     operations = (dist.ReduceOp.MIN, dist.ReduceOp.MAX, dist.ReduceOp.SUM)
+    reductions = ("min", "max", "sum")
 
     def nccl_all_reduce(values, numel, op):
         del numel
-        dist.all_reduce(values, op=operations[op], group=group)
+        # NCCL's float minimum drops a NaN; the keys keep it, as ``peer``.
+        keys = ordered_keys_(values, reductions[op])
+        dist.all_reduce(
+            values if keys is None else keys, op=operations[op], group=group
+        )
+        if keys is not None:
+            restore_ordered_(values, keys)
 
-    kernel = TorchKernel(nccl_all_reduce, compile=False, communicates=True)
+    def cuda_launch(values, numel, op, BLOCK_SIZE):
+        del BLOCK_SIZE
+        keyed = _ORDERED_KEYS.get(values.dtype) if op != _OPS["sum"] else None
+        if keyed is None:
+            # Sums, integers and 16-bit floats (their keys need a wider type).
+            return (lambda: nccl_all_reduce(values, numel, op),)
+        # One launch encodes the floats in place, NCCL reduces the integer
+        # view, one launch decodes: the keys need no buffer of their own.
+        bits = values.view(keyed)
+
+        def reduce() -> None:
+            dist.all_reduce(bits, op=operations[op], group=group)
+
+        threads = 256
+        grid = min(blocks(numel, threads), 1024)
+        arguments = (pointer(values), int64(numel))
+        name = f"hf_ordered_keys<{ctype(values.dtype)}, {op}, "
+        return (
+            CudaLaunch(name + "0>", grid, threads, arguments),
+            reduce,
+            CudaLaunch(name + "1>", grid, threads, arguments),
+        )
+
+    torch_kernel = TorchKernel(nccl_all_reduce, compile=False, communicates=True)
+    cuda_kernel = CudaKernel(
+        CudaSource(path=_DIR / "ordered.cu", include_root=_DIR),
+        launch=cuda_launch,
+        communicates=True,
+    )
     return BackendRegistry(
-        _NCCL_SPEC, {"cuda": kernel, "triton": kernel, "torch": kernel}
+        _NCCL_SPEC,
+        {"cuda": cuda_kernel, "triton": torch_kernel, "torch": torch_kernel},
     )
 
 

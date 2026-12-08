@@ -47,6 +47,7 @@ from hydroforge.execution.context import ACTIVE_MODEL
 from hydroforge.kernels.calls import compiled_operator_entry, recording_sink
 from hydroforge.parallel.launch import communication_backend
 from hydroforge.parallel.mesh import ParallelAxis
+from hydroforge.parallel.ordered import ordered_keys_, restore_ordered_
 
 Reduction = Literal["min", "max", "sum"]
 
@@ -329,21 +330,30 @@ def _run_validated_batch(
         return
     group = environment.group
     group_kwargs = {} if group is None else {"group": group}
+    staged = []
     with _coalescing_group(tensors[0].device, environment.backend, **group_kwargs):
         for tensor in tensors:
             # cpu() decodes emulated storage; never reduce its integer carrier.
             staging = tensor.cpu() if tensor.device.type == "mps" else tensor
+            # The libraries' float minimum drops a NaN; the keys keep it.
+            keys = ordered_keys_(staging, reduction)
+            carrier = staging if keys is None else keys
             if destination is None:
-                dist.all_reduce(staging, op=op, **group_kwargs)
+                dist.all_reduce(carrier, op=op, **group_kwargs)
             else:
                 dist.reduce(
-                    staging,
+                    carrier,
                     dst=environment.global_destination,
                     op=op,
                     **group_kwargs,
                 )
-            if staging is not tensor and environment.receives:
-                tensor.copy_(staging)
+            staged.append((tensor, staging, keys))
+    # A coalescing group launches its collectives as it closes: decode after.
+    for tensor, staging, keys in staged:
+        if keys is not None:
+            restore_ordered_(staging, keys)
+        if staging is not tensor and environment.receives:
+            tensor.copy_(staging)
 
 
 def _device_reduction(request: _CollectiveRequest) -> tuple[Any, str] | None:
