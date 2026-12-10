@@ -444,7 +444,11 @@ def _publish_after_close(
     final_path: Path,
     mode: int | None,
 ) -> None:
-    """Wait for the worker to close ``staged_path``, then atomically publish it."""
+    """Wait for the worker to close ``staged_path``, then atomically publish it.
+
+    The caller syncs the destination directory once for the whole batch
+    (:func:`_sync_published_directories`).
+    """
 
     if close_future is not None:
         close_future.result()
@@ -454,7 +458,26 @@ def _publish_after_close(
         unlink_source=True,
         mode=mode,
     )
-    fsync_directory(final_path.parent)
+
+
+def _sync_published_directories(
+    publishes: tuple[tuple[Future[Any], Path], ...],
+) -> None:
+    """Fsync each directory a batch of publishes renamed into, once.
+
+    Waits for every publish; a failed one is reported by its own future, and
+    only the directories that received a file are synced.
+    """
+
+    directories: set[Path] = set()
+    for future, directory in publishes:
+        try:
+            future.result()
+        except BaseException:
+            continue
+        directories.add(directory)
+    for directory in sorted(directories):
+        fsync_directory(directory)
 
 
 def _find_data_variable(ncfile: nc.Dataset, var_name: str) -> str:
@@ -679,7 +702,8 @@ def _create_output_files(
                     sv_values.dtype,
                 )
                 sv_var = ncfile.createVariable(
-                    sv_name,
+                    # A spec may name its file variable apart from its key.
+                    sv_spec.get("name", sv_name),
                     storage_dtype,
                     (sv_dim,),
                 )
@@ -803,6 +827,14 @@ class RankOutputWriter:
         ):
             raise NotADirectoryError(
                 f"output staging_dir is not a directory: {staging_base}"
+            )
+        if staging_base is not None and not output_split_by_year and rank == 0:
+            # Nothing publishes before close(): the staging directory holds
+            # the whole run, and output_dir only empty files until then.
+            logger.warning(
+                "output staging_dir %s without split_by_year: every row stays "
+                "in the staging directory until close()",
+                staging_base,
             )
         self._staging_base: Path | None = staging_base
         self._staging_dir: Path | None = None
@@ -949,9 +981,7 @@ class RankOutputWriter:
         cost a whole file per checkpoint.
         """
 
-        paths = sorted(
-            path for path in self._unsynced_paths if path not in self._staged_targets
-        )
+        paths = sorted(self._unsynced_paths)
         with cleanup_on_exit(
             "NetCDF output fsync",
             tuple(partial(fsync_file, path) for path in paths),
@@ -997,7 +1027,6 @@ class RankOutputWriter:
                 target = self._staged_targets.pop(stream.path, None)
                 if target is None:
                     continue
-                self._unsynced_paths.discard(stream.path)
                 close_fut = (
                     None if stream.worker is None else close_futures.get(stream.worker)
                 )
@@ -1006,6 +1035,7 @@ class RankOutputWriter:
             return
         executor = self._ensure_publish_executor()
         failures: list[BaseException] = []
+        publishes: list[tuple[Future[Any], Path]] = []
         for close_fut, staged_path, final_path, mode in items:
             try:
                 fut = executor.submit(
@@ -1015,6 +1045,16 @@ class RankOutputWriter:
                 failures.append(error)
                 continue
             self._pending_publishes.append(fut)
+            publishes.append((fut, final_path.parent))
+        if publishes:
+            # Submitted after the publishes it waits for: the pool starts
+            # tasks in order, so it never waits on one it is blocking.
+            try:
+                self._pending_publishes.append(
+                    executor.submit(_sync_published_directories, tuple(publishes))
+                )
+            except BaseException as error:
+                failures.append(error)
         self._latch_failures("NetCDF rolling staged publish", failures)
 
     def _drain_publishes(self, *, only_done: bool = False) -> list[BaseException]:
@@ -1066,7 +1106,6 @@ class RankOutputWriter:
                 )
             for staged_path, _final_path, _mode in remaining:
                 self._staged_targets.pop(staged_path, None)
-                self._unsynced_paths.discard(staged_path)
             self._staged_targets.clear()
             published_ok = True
         finally:
@@ -1284,16 +1323,6 @@ class RankOutputWriter:
                     # Keep the old permissions, but the run appends to the
                     # new file: a read-only predecessor must not lock it.
                     source.chmod(mode)
-            if use_staging:
-                # As in a direct run, this run's new (empty) files replace an
-                # earlier run's outputs now, not at the first publish: a run
-                # that stops before publishing must not leave the old rows
-                # looking like its own.
-                _install_copies(
-                    tuple(
-                        (source, output_dir / target.name) for source, target in moves
-                    )
-                )
 
             backups: list[tuple[Path, Path]] = []
             installed: list[Path] = []
@@ -1306,6 +1335,18 @@ class RankOutputWriter:
                     os.replace(source, target)
                     installed.append(target)
                 fsync_directory(active_dir)
+                if use_staging:
+                    # As in a direct run, this run's new (empty) files replace
+                    # an earlier run's outputs now, not at the first publish:
+                    # a run that stops before publishing must not leave the
+                    # old rows looking like its own. Last, so a failed local
+                    # install leaves dir untouched; all or none of the copies
+                    # land, and a failed copy rolls the local install back.
+                    _install_copies(
+                        tuple(
+                            (target, output_dir / target.name) for target in installed
+                        )
+                    )
             except BaseException as primary:
                 rollback_failures: list[BaseException] = []
                 for target in reversed(installed):
@@ -1417,7 +1458,10 @@ class RankOutputWriter:
                 counts.append((stream.key, stop - start))
                 stream.times[slot] = []
                 stream.submitted[slot] = stop
-            self._unsynced_paths.update(write.output_path for write in writes)
+            # A staged file syncs once, when it is published.
+            self._unsynced_paths.update(
+                write.output_path for write in writes if not write.defer_sync
+            )
             if worker is None:
                 # In process, one failed file does not hold back the others.
                 for index, write in enumerate(writes):

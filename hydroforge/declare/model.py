@@ -394,7 +394,9 @@ class OutputConfig(HydroForgeModel):
             "created. Checkpoints do not publish: until the next publish a "
             "file's rows exist only here, so a lost node or a crash loses "
             "them, and dir does not show a running year. It must hold a year "
-            "of the process's output (a full disk fails the run). None writes "
+            "of the process's output, or with split_by_year=False (nothing "
+            "publishes before close) the whole run's; a full disk fails the "
+            "run. None writes "
             "into dir directly; it has no effect when no NetCDF file is "
             "written."
         ),

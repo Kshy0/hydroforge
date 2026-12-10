@@ -368,11 +368,14 @@ def _nccl_all_reduce(group: Any) -> BackendRegistry:
         del numel
         # NCCL's float minimum drops a NaN; the keys keep it, as ``peer``.
         keys = ordered_keys_(values, reductions[op])
-        dist.all_reduce(
-            values if keys is None else keys, op=operations[op], group=group
-        )
-        if keys is not None:
-            restore_ordered_(values, keys)
+        try:
+            dist.all_reduce(
+                values if keys is None else keys, op=operations[op], group=group
+            )
+        finally:
+            # Also after a failure: values must not keep the keys.
+            if keys is not None:
+                restore_ordered_(values, keys)
 
     def cuda_launch(values, numel, op, BLOCK_SIZE):
         del BLOCK_SIZE

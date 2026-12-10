@@ -101,6 +101,7 @@ class _CollectiveRequest(HydroForgeModel):
         self._abis = tuple(
             _tensor_abi(tensor, operation=self.operation) for tensor in batch
         )
+        _reject_overlap(batch, operation=self.operation)
         object.__setattr__(self, "tensors", batch)
         return self
 
@@ -133,6 +134,34 @@ def _tensor_abi(
             f"{operation} does not support device {tensor.device.type!r}"
         ) from error
     return dtype_code, tensor.numel(), device_code
+
+
+def _reject_overlap(batch: Sequence[torch.Tensor], *, operation: str) -> None:
+    """Reject a batch whose tensors share elements.
+
+    The batch reduces in place, and a floating minimum or maximum encodes
+    each tensor in place before any collective runs (its result lands after
+    the coalescing group): a tensor reached twice would be encoded twice.
+    """
+
+    if len(batch) < 2:
+        return
+    spans = sorted(
+        (
+            # One device (validated above): the storage identifies the memory.
+            tensor.untyped_storage()._cdata,
+            tensor.storage_offset() * tensor.element_size(),
+            (tensor.storage_offset() + tensor.numel()) * tensor.element_size(),
+        )
+        for tensor in batch
+    )
+    for (storage, _start, stop), (other, start, _stop) in zip(
+        spans, spans[1:], strict=False
+    ):
+        if storage == other and start < stop:
+            raise ValueError(
+                f"{operation} tensors must not share elements: pass each tensor once"
+            )
 
 
 def _batch_signature(
@@ -331,27 +360,33 @@ def _run_validated_batch(
     group = environment.group
     group_kwargs = {} if group is None else {"group": group}
     staged = []
-    with _coalescing_group(tensors[0].device, environment.backend, **group_kwargs):
-        for tensor in tensors:
-            # cpu() decodes emulated storage; never reduce its integer carrier.
-            staging = tensor.cpu() if tensor.device.type == "mps" else tensor
-            # The libraries' float minimum drops a NaN; the keys keep it.
-            keys = ordered_keys_(staging, reduction)
-            carrier = staging if keys is None else keys
-            if destination is None:
-                dist.all_reduce(carrier, op=op, **group_kwargs)
-            else:
-                dist.reduce(
-                    carrier,
-                    dst=environment.global_destination,
-                    op=op,
-                    **group_kwargs,
-                )
-            staged.append((tensor, staging, keys))
-    # A coalescing group launches its collectives as it closes: decode after.
-    for tensor, staging, keys in staged:
-        if keys is not None:
-            restore_ordered_(staging, keys)
+    try:
+        with _coalescing_group(tensors[0].device, environment.backend, **group_kwargs):
+            for tensor in tensors:
+                # cpu() decodes emulated storage; never reduce its integer
+                # carrier.
+                staging = tensor.cpu() if tensor.device.type == "mps" else tensor
+                # The libraries' float minimum drops a NaN; the keys keep it.
+                keys = ordered_keys_(staging, reduction)
+                staged.append((tensor, staging, keys))
+                carrier = staging if keys is None else keys
+                if destination is None:
+                    dist.all_reduce(carrier, op=op, **group_kwargs)
+                else:
+                    dist.reduce(
+                        carrier,
+                        dst=environment.global_destination,
+                        op=op,
+                        **group_kwargs,
+                    )
+    finally:
+        # A coalescing group launches its collectives as it closes: decode
+        # after. A failed collective still decodes, so no float32/float64
+        # tensor is left holding keys.
+        for tensor, staging, keys in staged:
+            if keys is not None and (staging is tensor or environment.receives):
+                restore_ordered_(staging, keys)
+    for tensor, staging, _keys in staged:
         if staging is not tensor and environment.receives:
             tensor.copy_(staging)
 

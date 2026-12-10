@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import os
+import re
 import secrets
 import stat
 import tempfile
@@ -340,6 +341,9 @@ SHARED_FILESYSTEMS = frozenset(
 )
 
 
+_MOUNT_ESCAPE = re.compile(r"\\([0-7]{3})")
+
+
 def filesystem_type(path: str | Path, mounts: str | None = None) -> str | None:
     """The type of the filesystem holding ``path`` (Linux mount table), or
     ``None`` where it cannot be read.
@@ -362,10 +366,12 @@ def filesystem_type(path: str | Path, mounts: str | None = None) -> str | None:
         fields = line.split()
         if len(fields) < 3:
             continue
-        # Spaces in mount points are octal-escaped.
-        point = fields[1].replace("\\040", " ")
+        # The kernel octal-escapes space, tab, newline and backslash.
+        point = _MOUNT_ESCAPE.sub(lambda match: chr(int(match[1], 8)), fields[1])
         prefix = point.rstrip("/") + "/"
-        if (target == point or target.startswith(prefix)) and len(point) > best:
+        # ">=": a later mount on the same point (autofs, then the filesystem
+        # it mounts) hides the earlier one.
+        if (target == point or target.startswith(prefix)) and len(point) >= best:
             best, kind = len(point), fields[2]
     return kind
 
