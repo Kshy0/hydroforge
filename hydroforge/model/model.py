@@ -141,7 +141,7 @@ class AbstractModel(ModelDeclaration, ABC):
             self.close()
             return
         try:
-            self.close()
+            ModelRuntime.of(self).close(active_error=error)
         except BaseException as close_error:
             raise ResourceCleanupError(
                 "model after a failure", (error, close_error)

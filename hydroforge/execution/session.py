@@ -1145,7 +1145,45 @@ class ModelRuntime:
             hook(context)
         return context.commit()
 
-    def close(self) -> None:
+    @staticmethod
+    def _is_device_fault(error: BaseException | None) -> bool:
+        """Whether ``error`` is a sticky accelerator fault that poisoned the device context."""
+
+        if error is None:
+            return False
+        accelerator_error = getattr(torch, "AcceleratorError", None)
+        stack: list[BaseException] = [error]
+        seen: set[int] = set()
+        while stack:
+            current = stack.pop()
+            if id(current) in seen:
+                continue
+            seen.add(id(current))
+            if accelerator_error is not None and isinstance(current, accelerator_error):
+                return True
+            if isinstance(current, ResourceCleanupError):
+                stack.extend(current.errors)
+            if isinstance(current, RuntimeError):
+                text = str(current).lower()
+                if any(
+                    token in text
+                    for token in (
+                        "cuda error:",
+                        "hip error:",
+                        "xpu error:",
+                        "illegal memory access",
+                        "device-side assert",
+                        "illegal instruction",
+                        "unspecified launch failure",
+                    )
+                ):
+                    return True
+            cause = current.__cause__
+            if cause is not None:
+                stack.append(cause)
+        return False
+
+    def close(self, *, active_error: BaseException | None = None) -> None:
         """Release every resource of a materialized runtime; mark it closed."""
 
         if self.state != "materialized":
@@ -1154,16 +1192,36 @@ class ModelRuntime:
         execution = self.execution
         healthy = execution.failure is None
         status: BaseException | None = None
-        if healthy:
+        device_fault = self._is_device_fault(active_error)
+        if not device_fault and not healthy and execution.failure is not None:
+            failure_text = " ".join(str(part) for part in execution.failure).lower()
+            device_fault = any(
+                token in failure_text
+                for token in (
+                    "acceleratorerror",
+                    "cuda error:",
+                    "hip error:",
+                    "illegal memory access",
+                    "device-side assert",
+                )
+            )
+        if healthy and not device_fault:
             try:
                 status = execution.status.check()
             except BaseException as error:
                 status = error
-        if healthy and self.halo is not None and self.plan.device.type == "cuda":
+                device_fault = self._is_device_fault(error)
+        if (
+            healthy
+            and not device_fault
+            and self.halo is not None
+            and self.plan.device.type == "cuda"
+        ):
             if torch.cuda.is_available():
                 try:
                     torch.cuda.synchronize(self.plan.device)
                 except BaseException as error:
+                    device_fault = self._is_device_fault(error)
                     status = (
                         error
                         if status is None
@@ -1171,12 +1229,22 @@ class ModelRuntime:
                             "model close device synchronization", (status, error)
                         )
                     )
-        if self.channel.distributed:
+        if self.channel.distributed and not device_fault:
             # Every rank learns whether kernels failed on any rank: one that
-            # has not failed yet fails its close with them.
+            # has not failed yet fails its close with them.  Skip coordination
+            # when a sticky accelerator fault poisoned the device context,
+            # because peers waiting on device-side peer signals cannot reach
+            # close and a blocking collective would hang until timeout.
             found = status if status is not None else execution.status.error
+            close_timeout = (
+                10.0 if (active_error is not None or found is not None) else None
+            )
             try:
-                failures = self.channel.gather(found, phase="runtime.close.status")
+                failures = self.channel.gather(
+                    found,
+                    phase="runtime.close.status",
+                    timeout=close_timeout,
+                )
             except BaseException as error:
                 status = (
                     error

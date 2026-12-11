@@ -312,6 +312,7 @@ class _Exchange:
     owner: Any = None  # the executor that holds ``graph``
     table_digest: bytes = b""  # of the ID tables the plan was built from
     stats: dict[str, int] = field(default_factory=dict)
+    static_ready: bool = False
 
     def _bind_csr(self, weight_tensor: torch.Tensor, use_entries: int) -> Any:
         assert self.csr_pack is not None and self.csr_binder is not None
@@ -413,6 +414,7 @@ class _Exchange:
 
         graph, owner = self.graph, self.owner
         self.graph, self.owner = None, None
+        self.static_ready = False
         if graph is not None and owner.owns(graph):
             owner.release(graph)
 
@@ -698,6 +700,7 @@ def exchange_(
     target_ids: torch.Tensor,
     source_ids: torch.Tensor,
     weights: torch.Tensor,
+    static: bool = False,
 ) -> None:
     """Fill import ``port`` (``"module.port"``) from its export through a link
     table: each linked target point becomes the weighted sum of its sources.
@@ -750,6 +753,19 @@ def exchange_(
         )
     executor = runtime.execution.executor
     exchange = runtime.remaps.get(port)
+    if (
+        static
+        and exchange is not None
+        and exchange.static_ready
+        and exchange.source is source
+        and exchange.target is target
+        and exchange.target_ids is target_ids
+        and exchange.source_ids is source_ids
+        and exchange.weights is weights
+        and not exchange.graph_stale(executor, weights)
+    ):
+        exchange.run(executor)
+        return
     level = _REBUILD
     if exchange is not None and exchange.source is source and exchange.target is target:
         if (
@@ -791,6 +807,8 @@ def exchange_(
         if exchange.weights is not weights:
             exchange.reweigh(weights)
     exchange.run(executor)
+    if static and not exchange.graph_stale(executor, weights):
+        exchange.static_ready = True
 
 
 __all__ = ["exchange_"]
