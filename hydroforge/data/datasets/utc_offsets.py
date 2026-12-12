@@ -43,7 +43,10 @@ def utc_offset_value(value: Any) -> timedelta | np.ndarray | None:
     if value is None:
         return None
     if isinstance(value, np.timedelta64):
-        value = value.astype("timedelta64[us]").item()
+        seconds = value.astype("timedelta64[s]")
+        if np.isnat(value) or seconds.astype(value.dtype) != value:
+            raise ValueError("utc_offset must be a whole number of seconds")
+        value = seconds.item()
     if not isinstance(value, np.ndarray):
         return utc_offset_duration(value)
     if np.ma.isMaskedArray(value):

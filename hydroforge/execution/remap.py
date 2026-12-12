@@ -294,7 +294,7 @@ class _Exchange:
     send_rows: torch.Tensor  # source points this rank owns and a link needs
     staging: torch.Tensor  # (carried, owned then received source points)
     linked: torch.Tensor  # target points this rank owns that links fill
-    # Per pass (non-CUDA fallback): target points (each once), staging rows, table entries.
+    # Per pass: target points, staging rows, table entries in link order.
     passes: tuple[tuple[torch.Tensor, torch.Tensor, torch.Tensor], ...]
     pass_entries: tuple[np.ndarray, ...]
     halo: Any = None
@@ -312,7 +312,6 @@ class _Exchange:
     owner: Any = None  # the executor that holds ``graph``
     table_digest: bytes = b""  # of the ID tables the plan was built from
     stats: dict[str, int] = field(default_factory=dict)
-    static_ready: bool = False
 
     def _bind_csr(self, weight_tensor: torch.Tensor, use_entries: int) -> Any:
         assert self.csr_pack is not None and self.csr_binder is not None
@@ -414,7 +413,6 @@ class _Exchange:
 
         graph, owner = self.graph, self.owner
         self.graph, self.owner = None, None
-        self.static_ready = False
         if graph is not None and owner.owns(graph):
             owner.release(graph)
 
@@ -481,14 +479,14 @@ def _check_ids(name: str, ids: torch.Tensor) -> None:
 
 
 def _host_ids(ids: torch.Tensor) -> np.ndarray:
-    return ids.detach().cpu().numpy().astype(np.int64)
+    return np.ascontiguousarray(ids.detach().cpu().numpy(), dtype=np.int64)
 
 
 def _table_digest(to_ids: np.ndarray, from_ids: np.ndarray) -> bytes:
     digest = hashlib.sha256()
     for table in (to_ids, from_ids):
         digest.update(np.int64(table.size).tobytes())
-        digest.update(table.tobytes())
+        digest.update(memoryview(table).cast("B"))
     return digest.digest()
 
 
@@ -510,7 +508,6 @@ def _prepare(
     dims: tuple[tuple[str, ...] | None, tuple[str, ...] | None],
     target_ids: torch.Tensor,
     source_ids: torch.Tensor,
-    weights: torch.Tensor,
 ) -> _Prepared:
     source = _side(runtime, source_name, dims[0])
     target = _side(runtime, target_name, dims[1])
@@ -518,13 +515,6 @@ def _prepare(
         raise ValueError(
             f"exchange {source_name!r} -> {target_name!r}: the source carries "
             f"axes of extents {source.carried}, the target {target.carried}"
-        )
-    if (
-        not target_ids.shape == source_ids.shape == weights.shape
-        or target_ids.ndim != 1
-    ):
-        raise ValueError(
-            "exchange link tables must be one-dimensional and equal in length"
         )
     to_ids, from_ids = _host_ids(target_ids), _host_ids(source_ids)
     return _Prepared(source, target, to_ids, from_ids, _table_digest(to_ids, from_ids))
@@ -644,7 +634,16 @@ def _build(
         linked_d = (
             csr_pack[0] if csr_pack is not None else as_device(np.zeros(0, np.int64))
         )
+    elif device.type == "cpu":
+        # CPU index_add_ accumulates along the indexed axis in input order.
+        # A single call handles even a highly skewed table without launching
+        # one Python iteration per upstream point of the busiest target.
+        if rows.size:
+            passes = ((as_device(rows), as_device(slots), as_device(entries)),)
+            pass_entries = (entries,)
+        linked_d = as_device(np.unique(rows))
     else:
+        # On accelerators repeated indices can race. Keep each pass unique.
         turns = occurrences(rows) if rows.size else np.zeros(0, np.int64)
         if turns.size:
             t_order = np.argsort(turns, kind="stable")
@@ -717,8 +716,12 @@ def exchange_(
     (and costs one host comparison), and ID tables that differ across ranks
     raise on every rank. A different weight tensor of the same links only
     re-slices the weights. Weights on the model device are read at every
-    call, so they may change in place; ID tables are read when the plan is
-    built. Under a CUDA-graph executor the exchange is captured at its first
+    call, so they may change in place. By default even in-place ID updates
+    are detected. With static=True the caller guarantees that each ID tensor
+    and off-device weight tensor stays immutable while cached. This skips
+    repeated host reads. All ranks still agree on plan changes, including
+    a local graph invalidation.
+    Under a CUDA-graph executor the exchange is captured at its first
     call and replayed after: a new host weight tensor is copied into the
     captured buffers, while a new device tensor recaptures every rank, so
     change device weights in place when they change often.
@@ -743,6 +746,8 @@ def exchange_(
             f"exchange_ {port!r} is not differentiable; its source, target and "
             "weights must not require gradients"
         )
+    if type(static) is not bool:
+        raise TypeError("exchange static must be a bool")
     _check_ids("target_ids", target_ids)
     _check_ids("source_ids", source_ids)
     # Every input check precedes the agreement, where a failure reaches peers.
@@ -751,33 +756,26 @@ def exchange_(
             f"exchange weights of shape {tuple(weights.shape)} do not match "
             f"the link table of shape {tuple(target_ids.shape)}"
         )
+    if source_ids.shape != target_ids.shape or target_ids.ndim != 1:
+        raise ValueError(
+            "exchange link tables must be one-dimensional and equal in length"
+        )
     executor = runtime.execution.executor
     exchange = runtime.remaps.get(port)
-    if (
-        static
-        and exchange is not None
-        and exchange.static_ready
-        and exchange.source is source
-        and exchange.target is target
-        and exchange.target_ids is target_ids
-        and exchange.source_ids is source_ids
-        and exchange.weights is weights
-        and not exchange.graph_stale(executor, weights)
-    ):
-        exchange.run(executor)
-        return
     level = _REBUILD
     if exchange is not None and exchange.source is source and exchange.target is target:
         if (
-            exchange.target_ids is target_ids and exchange.source_ids is source_ids
+            static
+            and exchange.target_ids is target_ids
+            and exchange.source_ids is source_ids
         ) or exchange.table_digest == _table_digest(
             _host_ids(target_ids), _host_ids(source_ids)
         ):
             exchange.target_ids, exchange.source_ids = target_ids, source_ids
             level = _RECAPTURE if exchange.graph_stale(executor, weights) else _REPLAY
     # Ranks act on one decision: a rank alone in a collective would hang.
-    tag = digest63(("exchange_", port))
     if runtime.plan.spatial_world_size > 1:
+        tag = digest63(("exchange_", port))
         agreed, highest = runtime.channel.exchange_sync(level, tag)
     else:
         agreed = highest = level
@@ -790,7 +788,6 @@ def exchange_(
             (offered.dims, declared.dims),
             target_ids,
             source_ids,
-            weights,
         )
     if highest == _REBUILD and runtime.plan.spatial_world_size > 1:
         # A rank whose inputs failed above has published it by now: the old
@@ -804,11 +801,11 @@ def exchange_(
     else:
         if agreed == _RECAPTURE:
             exchange.drop_graph()
-        if exchange.weights is not weights:
+        if exchange.weights is not weights or (
+            not static and weights.device != source.device
+        ):
             exchange.reweigh(weights)
     exchange.run(executor)
-    if static and not exchange.graph_stale(executor, weights):
-        exchange.static_ready = True
 
 
 __all__ = ["exchange_"]

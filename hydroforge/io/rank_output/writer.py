@@ -18,6 +18,7 @@ import tempfile
 from collections import OrderedDict, deque
 from collections.abc import Callable, Iterable, Mapping
 from concurrent.futures import Future, ProcessPoolExecutor, ThreadPoolExecutor
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime
 from functools import cache, partial
@@ -355,32 +356,73 @@ def _publish_staged_file(
         staged_path.unlink(missing_ok=True)
 
 
-def _install_copies(items: tuple[tuple[Path, Path], ...]) -> None:
-    """Copy each ``(source, target)`` over its target, all or none.
+@contextmanager
+def _install_files(moves: Iterable[tuple[Path, Path]], directory: Path):
+    """Keep recoverable predecessors beside their targets until commit.
 
-    Every copy is written and synced beside its target first; only then do
-    the renames run, so a failed copy leaves every target as it was.
+    A nested install (staging followed by final copies) can fail during
+    either its renames or its directory sync. Undo both batches in that case.
     """
+
+    backups: list[tuple[Path, Path | None]] = []
+    try:
+        for source, target in moves:
+            backup = None
+            if os.path.lexists(target):
+                backup = directory / f".hydroforge-backup-{uuid4().hex}.tmp"
+                os.replace(target, backup)
+            backups.append((target, backup))
+            os.replace(source, target)
+        fsync_directory(directory)
+        yield
+    except BaseException as primary:
+        failures = []
+        for target, backup in reversed(backups):
+            try:
+                if backup is None:
+                    target.unlink(missing_ok=True)
+                else:
+                    os.replace(backup, target)
+            except BaseException as error:
+                failures.append(error)
+        if backups:
+            try:
+                fsync_directory(directory)
+            except BaseException as error:
+                failures.append(error)
+        if failures:
+            raise ResourceCleanupError(
+                f"NetCDF file creation rollback in {directory}",
+                (primary, *failures),
+            ) from primary
+        raise
+    for _, backup in backups:
+        if backup is not None:
+            try:
+                backup.unlink()
+            except OSError:
+                logger.exception("failed to remove old NetCDF backup %s", backup)
+
+
+def _install_copies(sources: Iterable[Path], directory: Path) -> None:
+    """Prepare and sync all placeholders before replacing any output."""
 
     copies: list[tuple[Path, Path]] = []
     try:
-        for source, target in items:
-            tmp_path = target.parent / f".hydroforge-publish-{uuid4().hex}.tmp"
-            copies.append((tmp_path, target))
+        for source in sources:
+            tmp_path = directory / f".hydroforge-publish-{uuid4().hex}.tmp"
+            copies.append((tmp_path, directory / source.name))
             shutil.copyfile(source, tmp_path)
             tmp_path.chmod(stat.S_IMODE(source.stat().st_mode))
             fsync_file(tmp_path)
-        for tmp_path, target in copies:
-            os.replace(tmp_path, target)
-    except BaseException:
+        with _install_files(copies, directory):
+            pass
+    finally:
         for tmp_path, _target in copies:
             try:
                 tmp_path.unlink(missing_ok=True)
             except OSError:
-                pass
-        raise
-    for directory in sorted({target.parent for _source, target in items}):
-        fsync_directory(directory)
+                logger.exception("failed to remove NetCDF placeholder %s", tmp_path)
 
 
 def _publish_staged_files(
@@ -1284,12 +1326,9 @@ class RankOutputWriter:
             )
         )
         stage_output = stage_root / "new"
-        backup_dir = stage_root / "old"
         moves: list[tuple[Path, Path]] = []
-        preserve_staging = False
         try:
             stage_output.mkdir()
-            backup_dir.mkdir()
             for out_name in selected:
                 schema = self._netcdf_schemas[out_name]
                 expected = install_by_variable[out_name]
@@ -1324,61 +1363,21 @@ class RankOutputWriter:
                     # new file: a read-only predecessor must not lock it.
                     source.chmod(mode)
 
-            backups: list[tuple[Path, Path]] = []
-            installed: list[Path] = []
-            try:
-                for index, (source, target) in enumerate(moves):
-                    if os.path.lexists(target):
-                        backup = backup_dir / f"{index}.nc"
-                        os.replace(target, backup)
-                        backups.append((target, backup))
-                    os.replace(source, target)
-                    installed.append(target)
-                fsync_directory(active_dir)
+            with _install_files(moves, active_dir):
                 if use_staging:
-                    # As in a direct run, this run's new (empty) files replace
-                    # an earlier run's outputs now, not at the first publish:
-                    # a run that stops before publishing must not leave the
-                    # old rows looking like its own. Last, so a failed local
-                    # install leaves dir untouched; all or none of the copies
-                    # land, and a failed copy rolls the local install back.
-                    _install_copies(
-                        tuple(
-                            (target, output_dir / target.name) for target in installed
-                        )
-                    )
-            except BaseException as primary:
-                rollback_failures: list[BaseException] = []
-                for target in reversed(installed):
-                    try:
-                        target.unlink(missing_ok=True)
-                    except BaseException as error:
-                        rollback_failures.append(error)
-                for target, backup in reversed(backups):
-                    try:
-                        os.replace(backup, target)
-                    except BaseException as error:
-                        rollback_failures.append(error)
-                if rollback_failures:
-                    preserve_staging = True
-                    error = ResourceCleanupError(
-                        "NetCDF file creation rollback; recovery files "
-                        f"retained at {stage_root}",
-                        [primary, *rollback_failures],
-                    )
-                    raise error from primary
-                raise
+                    # An earlier run's rows must not look like this run's
+                    # before rollover or close publishes the actual results.
+                    _install_copies((target for _, target in moves), output_dir)
         finally:
-            if not preserve_staging:
-                try:
-                    shutil.rmtree(stage_root)
-                except FileNotFoundError:
-                    pass
-                except Exception:
-                    logger.exception(
-                        "failed to remove NetCDF transaction staging directory %s",
-                        stage_root,
-                    )
+            try:
+                shutil.rmtree(stage_root)
+            except FileNotFoundError:
+                pass
+            except Exception:
+                logger.exception(
+                    "failed to remove NetCDF transaction staging directory %s",
+                    stage_root,
+                )
 
         # The data transaction is now complete.  Publish owner state in one
         # non-I/O section, then report telemetry on a best-effort basis.

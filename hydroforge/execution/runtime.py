@@ -18,6 +18,7 @@ import torch
 
 from hydroforge.contracts.precision import matmul_scope
 from hydroforge.core.errors import (
+    ResourceCleanupError,
     cleanup_on_exit,
     failure_description,
 )
@@ -32,6 +33,61 @@ from hydroforge.kernels.toolchain import CompileRequest
 
 if TYPE_CHECKING:
     from hydroforge.execution.session import ModelRuntime
+
+
+# CUDA/HIP runtime codes after which the context is unusable: ECC
+# uncorrectable, illegal address, launch timeout, device assert, hardware
+# stack error, illegal instruction, misaligned address, invalid address
+# space, invalid PC, launch failure, unknown.
+_STICKY_ERROR_CODES = frozenset({214, 700, 702, 710, 714, 715, 716, 717, 718, 719, 999})
+# Messages of the same faults, for errors that carry no runtime code.
+_STICKY_MESSAGES = (
+    "illegal memory access",
+    "device-side assert",
+    "illegal instruction",
+    "misaligned address",
+    "unspecified launch failure",
+    "uncorrectable ecc error",
+)
+
+
+def is_device_fault(error: BaseException | None) -> bool:
+    """Whether ``error`` is a sticky accelerator fault that poisoned the device context.
+
+    An accelerator error decides by its runtime code: an invalid argument,
+    a bad device ordinal or a failed allocation leaves the context usable,
+    and a device fault closes the shared control plane. Other errors match
+    the messages of the sticky faults.
+    """
+
+    if error is None:
+        return False
+    accelerator_error = getattr(torch, "AcceleratorError", None)
+    stack: list[BaseException] = [error]
+    seen: set[int] = set()
+    while stack:
+        current = stack.pop()
+        if id(current) in seen:
+            continue
+        seen.add(id(current))
+        if isinstance(current, ResourceCleanupError):
+            stack.extend(current.failures)
+        code = (
+            getattr(current, "error_code", None)
+            if accelerator_error is not None and isinstance(current, accelerator_error)
+            else None
+        )
+        if type(code) is int:
+            if code in _STICKY_ERROR_CODES:
+                return True
+        elif isinstance(current, RuntimeError):
+            text = failure_description(current)["message"].lower()
+            if any(token in text for token in _STICKY_MESSAGES):
+                return True
+        cause = current.__cause__
+        if cause is not None:
+            stack.append(cause)
+    return False
 
 
 class ModelExecution:
@@ -78,6 +134,7 @@ class ModelExecution:
         self.structural_revision = 0
         self.step: Any = None
         self._failure: tuple[str, str, str] | None = None
+        self.device_fault = False
         self.closed = False
 
     @contextmanager
@@ -130,6 +187,7 @@ class ModelExecution:
 
         if self.closed:
             return
+        self.device_fault = self.device_fault or is_device_fault(error)
         if self._failure is None:
             self._failure = (
                 phase,

@@ -58,6 +58,7 @@ from hydroforge.statistics.windows import (
     validate_statistics_window_schedule,
 )
 
+_TABLE_CACHE_BYTES = 64 << 20
 _INNER_LAST = int(SampleFlags.INNER_LAST)
 _OUTER_FIRST = int(SampleFlags.OUTER_FIRST)
 
@@ -346,19 +347,28 @@ class LocalFold:
         # values: whole days repeat, so most dates reuse them.
         self._order: dict[str, tuple[int, ...]] = {}
         self._class_of: dict[str, torch.Tensor] = {}
-        self._tables: OrderedDict[tuple[str, Any], torch.Tensor] = OrderedDict()
+        self._tables: OrderedDict[tuple[Any, ...], torch.Tensor] = OrderedDict()
+        self._table_bytes = 0
+        self.peak_table_bytes = 0
         self._constants: dict[tuple[Any, ...], torch.Tensor] = {}
         self._decoded: frozenset[str] = frozenset(
             variable.name
             for variable in variables
             if any(isinstance(ring, EmulatedTensor) for ring in variable.days.values())
         )
+        # Clock variables on one output coordinate share their class map.
+        indices: dict[tuple[int, torch.device], torch.Tensor] = {}
         for variable in variables:
             device = self._device(variable)
             order = tuple(sorted(variable.classes))
-            index = torch.zeros(variable.rows, dtype=torch.int64, device=device)
-            for position, seconds in enumerate(order):
-                index.index_fill_(0, variable.classes[seconds].to(device), position)
+            key = (id(variable.classes), device)
+            index = indices.get(key)
+            if index is None:
+                index = indices[key] = torch.zeros(
+                    variable.rows, dtype=torch.int64, device=device
+                )
+                for position, seconds in enumerate(order):
+                    index.index_fill_(0, variable.classes[seconds].to(device), position)
             self._order[variable.name] = order
             self._class_of[variable.name] = index
 
@@ -417,21 +427,32 @@ class LocalFold:
     ) -> torch.Tensor:
         """The per-point table of per-class values (``None`` is NaN)."""
 
-        key = (variable.name, kind, dtype, per_class)
+        index = self._class_of[variable.name]
+        key = (id(index), kind, dtype, per_class)
         table = self._tables.get(key)
         if table is not None:
             self._tables.move_to_end(key)
         else:
-            # Least recently used tables leave first, one at a time.
-            if len(self._tables) >= 256:
-                self._tables.popitem(last=False)
-            index = self._class_of[variable.name]
             values = tuple(float("nan") if v is None else v for v in per_class)
             classes = torch.tensor(values, dtype=dtype).to(index.device)
             # One offset: a one-entry table broadcasts along the points.
+            size = classes.element_size() * (
+                1 if len(per_class) == 1 else index.numel()
+            )
+            if size > _TABLE_CACHE_BYTES:
+                return classes[index]
+            # Keep both the expanded device tables and small host keys bounded.
+            while (
+                len(self._tables) >= 256
+                or self._table_bytes + size > _TABLE_CACHE_BYTES
+            ):
+                _, oldest = self._tables.popitem(last=False)
+                self._table_bytes -= oldest.nbytes
             table = self._tables[key] = (
                 classes if len(per_class) == 1 else classes[index]
             )
+            self._table_bytes += table.nbytes
+            self.peak_table_bytes = max(self.peak_table_bytes, self._table_bytes)
         return table
 
     def _rows(

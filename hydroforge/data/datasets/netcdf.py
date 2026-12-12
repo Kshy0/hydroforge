@@ -239,11 +239,14 @@ def _tile_plan(
     ) + columns // tile_width
     order = np.argsort(tile_ids, kind="stable")
     boundaries = np.flatnonzero(np.diff(tile_ids[order]) != 0) + 1
-    if boundaries.size >= 128:
-        return None
+    # Amortize a slice call against roughly 32 KiB of float32 cells per
+    # frame. For large sparse grids group neighbouring tiles in row-major
+    # order rather than switching to the entire bounding box at tile 129.
+    budget = max(128, min(4096, bbox_area // 8192))
+    stride = -(-(boundaries.size + 1) // budget)
     tiles = []
-    covered = 0
-    for positions in np.split(order, boundaries):
+    covered = touched = 0
+    for positions in np.split(order, boundaries[stride - 1 :: stride]):
         start_y, stop_y = int(rows[positions].min()), int(rows[positions].max()) + 1
         start_x = int(columns[positions].min())
         stop_x = int(columns[positions].max()) + 1
@@ -252,10 +255,13 @@ def _tile_plan(
         )
         tiles.append((slice(start_y, stop_y), slice(start_x, stop_x), positions, local))
         covered += (stop_y - start_y) * (stop_x - start_x)
+        touched += ((stop_y - 1) // tile_height - start_y // tile_height + 1) * (
+            (stop_x - 1) // tile_width - start_x // tile_width + 1
+        )
     physical_bbox = (maximum_y // tile_height - minimum_y // tile_height + 1) * (
         maximum_x // tile_width - minimum_x // tile_width + 1
     )
-    if covered * 2 < bbox_area and (not chunked or len(tiles) * 2 < physical_bbox):
+    if covered * 2 < bbox_area and (not chunked or touched * 2 < physical_bbox):
         return tuple(tiles)
     return None
 

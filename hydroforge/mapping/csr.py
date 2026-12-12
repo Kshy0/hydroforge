@@ -20,7 +20,7 @@ from typing import Any
 import numpy as np
 from numba import njit, prange
 
-from hydroforge.core.arrays import immutable_array
+from hydroforge.core.arrays import canonical_ids, immutable_array
 
 # --------------------------------------------------------------------------- #
 # Numba CSR kernels
@@ -106,10 +106,7 @@ def _heapsort_slice(
             child = 2 * i + 1
             if child >= last:
                 break
-            if (
-                child + 1 < last
-                and indices[start + child] < indices[start + child + 1]
-            ):
+            if child + 1 < last and indices[start + child] < indices[start + child + 1]:
                 child += 1
             if indices[start + i] < indices[start + child]:
                 ti = indices[start + i]
@@ -390,6 +387,15 @@ class _COOView:
     shape: tuple[int, int]
 
 
+def _index_vector(values: Any, label: str) -> np.ndarray:
+    # An empty Python sequence carries no dtype.
+    if isinstance(values, (list, tuple)) and not values:
+        return np.empty(0, dtype=np.int64)
+    if type(values) is np.ndarray and values.dtype == np.int64 and values.ndim == 1:
+        return np.ascontiguousarray(values)
+    return canonical_ids(values, label=label)
+
+
 class CSRMatrix:
     """Lightweight, canonical-aware CSR sparse matrix with optional immutability."""
 
@@ -430,7 +436,9 @@ class CSRMatrix:
                 ("sparse_indices", raw_indices, indices_raw),
                 ("sparse_indptr", raw_indptr, indptr_raw),
             ):
-                if (isinstance(raw, np.ndarray) or comp.size > 0) and comp.dtype not in {
+                if (
+                    isinstance(raw, np.ndarray) or comp.size > 0
+                ) and comp.dtype not in {
                     np.dtype(np.int32),
                     np.dtype(np.int64),
                 }:
@@ -463,9 +471,11 @@ class CSRMatrix:
                 if dtype is not None
                 else np.asarray(raw_data)
             )
-            rows_arr = np.ascontiguousarray(np.asarray(raw_rows, dtype=np.int64))
-            cols_arr = np.ascontiguousarray(np.asarray(raw_cols, dtype=np.int64))
-            if not (data_arr.size == rows_arr.size == cols_arr.size):
+            rows_arr = _index_vector(raw_rows, "COO row indices")
+            cols_arr = _index_vector(raw_cols, "COO column indices")
+            if data_arr.ndim != 1 or not (
+                data_arr.size == rows_arr.size == cols_arr.size
+            ):
                 raise ValueError("COO data, row, and col lengths must match")
             if shape is None:
                 n_rows = int(rows_arr.max()) + 1 if rows_arr.size else 0
@@ -545,9 +555,7 @@ class CSRMatrix:
         return self
 
     def tocoo(self) -> _COOView:
-        row = np.repeat(
-            np.arange(self._shape[0], dtype=np.int64), np.diff(self.indptr)
-        )
+        row = np.repeat(np.arange(self._shape[0], dtype=np.int64), np.diff(self.indptr))
         return _COOView(
             row=row,
             col=self.indices.copy(),
@@ -645,9 +653,15 @@ class CSRMatrix:
         if isinstance(row_key, slice):
             rows = np.arange(*row_key.indices(self._shape[0]), dtype=np.int64)
         else:
-            rows = np.ascontiguousarray(np.asarray(row_key, dtype=np.int64))
-            if rows.ndim != 1:
-                raise ValueError("row selection must be one-dimensional")
+            if np.ma.is_masked(row_key):
+                raise ValueError("row selection contains missing values")
+            indices = np.asarray(row_key)
+            if indices.dtype.kind == "b":
+                if indices.shape != (self._shape[0],):
+                    raise IndexError("boolean row mask must match the row count")
+                rows = np.flatnonzero(indices)
+            else:
+                rows = _index_vector(row_key, "row selection")
             if rows.size:
                 rows = np.where(rows < 0, rows + self._shape[0], rows)
                 if np.any((rows < 0) | (rows >= self._shape[0])):

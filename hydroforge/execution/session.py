@@ -43,7 +43,7 @@ from hydroforge.execution.context import managed_step_active, model_call
 from hydroforge.execution.inputs import InputBinding, prepare_payloads, shard_inputs
 from hydroforge.execution.namespace import bind_field_owners, bind_namespace
 from hydroforge.execution.progress import ProgressRuntime, ProgressState
-from hydroforge.execution.runtime import ModelExecution
+from hydroforge.execution.runtime import ModelExecution, is_device_fault
 from hydroforge.execution.signatures import compiled_signature, declaration_signature
 from hydroforge.execution.status import DeviceStatus
 from hydroforge.execution.step import compile_step_policies
@@ -1145,44 +1145,6 @@ class ModelRuntime:
             hook(context)
         return context.commit()
 
-    @staticmethod
-    def _is_device_fault(error: BaseException | None) -> bool:
-        """Whether ``error`` is a sticky accelerator fault that poisoned the device context."""
-
-        if error is None:
-            return False
-        accelerator_error = getattr(torch, "AcceleratorError", None)
-        stack: list[BaseException] = [error]
-        seen: set[int] = set()
-        while stack:
-            current = stack.pop()
-            if id(current) in seen:
-                continue
-            seen.add(id(current))
-            if accelerator_error is not None and isinstance(current, accelerator_error):
-                return True
-            if isinstance(current, ResourceCleanupError):
-                stack.extend(current.errors)
-            if isinstance(current, RuntimeError):
-                text = str(current).lower()
-                if any(
-                    token in text
-                    for token in (
-                        "cuda error:",
-                        "hip error:",
-                        "xpu error:",
-                        "illegal memory access",
-                        "device-side assert",
-                        "illegal instruction",
-                        "unspecified launch failure",
-                    )
-                ):
-                    return True
-            cause = current.__cause__
-            if cause is not None:
-                stack.append(cause)
-        return False
-
     def close(self, *, active_error: BaseException | None = None) -> None:
         """Release every resource of a materialized runtime; mark it closed."""
 
@@ -1192,25 +1154,13 @@ class ModelRuntime:
         execution = self.execution
         healthy = execution.failure is None
         status: BaseException | None = None
-        device_fault = self._is_device_fault(active_error)
-        if not device_fault and not healthy and execution.failure is not None:
-            failure_text = " ".join(str(part) for part in execution.failure).lower()
-            device_fault = any(
-                token in failure_text
-                for token in (
-                    "acceleratorerror",
-                    "cuda error:",
-                    "hip error:",
-                    "illegal memory access",
-                    "device-side assert",
-                )
-            )
+        device_fault = execution.device_fault or is_device_fault(active_error)
         if healthy and not device_fault:
             try:
                 status = execution.status.check()
             except BaseException as error:
                 status = error
-                device_fault = self._is_device_fault(error)
+                device_fault = is_device_fault(error)
         if (
             healthy
             and not device_fault
@@ -1221,7 +1171,7 @@ class ModelRuntime:
                 try:
                     torch.cuda.synchronize(self.plan.device)
                 except BaseException as error:
-                    device_fault = self._is_device_fault(error)
+                    device_fault = is_device_fault(error)
                     status = (
                         error
                         if status is None
@@ -1229,21 +1179,21 @@ class ModelRuntime:
                             "model close device synchronization", (status, error)
                         )
                     )
-        if self.channel.distributed and not device_fault:
-            # Every rank learns whether kernels failed on any rank: one that
-            # has not failed yet fails its close with them.  Skip coordination
-            # when a sticky accelerator fault poisoned the device context,
-            # because peers waiting on device-side peer signals cannot reach
-            # close and a blocking collective would hang until timeout.
+        if self.channel.distributed and device_fault:
+            # Do not wait for a peer that may be stuck on a device signal.
+            # Breaking the shared socket wakes peers even if this process lives.
+            self.channel.disconnect()
+        elif self.channel.distributed:
+            # A healthy rank cannot know whether a peer skipped coordination.
+            # A faulted peer's disconnect wakes it on the socket plane, so it
+            # waits for a slow peer there; a process group is never woken,
+            # so the wait is bounded.
             found = status if status is not None else execution.status.error
-            close_timeout = (
-                10.0 if (active_error is not None or found is not None) else None
-            )
             try:
                 failures = self.channel.gather(
                     found,
                     phase="runtime.close.status",
-                    timeout=close_timeout,
+                    timeout=None if self.channel.wakes_peers else 10.0,
                 )
             except BaseException as error:
                 status = (

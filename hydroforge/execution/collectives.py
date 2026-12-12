@@ -146,18 +146,23 @@ def _reject_overlap(batch: Sequence[torch.Tensor], *, operation: str) -> None:
 
     if len(batch) < 2:
         return
-    spans = sorted(
-        (
-            # One device (validated above): the storage identifies the memory.
-            tensor.untyped_storage()._cdata,
-            tensor.storage_offset() * tensor.element_size(),
-            (tensor.storage_offset() + tensor.numel()) * tensor.element_size(),
-        )
-        for tensor in batch
-    )
-    for (storage, _start, stop), (other, start, _stop) in zip(
-        spans, spans[1:], strict=False
-    ):
+    # Two independent from_numpy/frombuffer calls can wrap the same bytes
+    # with distinct storage objects: on CPU and CUDA, contiguous tensors on
+    # one device have directly comparable, half-open address ranges. An MPS
+    # data_ptr is its Metal buffer's handle, not an address (handles of
+    # separate buffers lie a few hundred bytes apart), so there the storage
+    # identifies the memory and offsets locate the bytes.
+    by_storage = batch[0].device.type == "mps"
+    spans = []
+    for tensor in batch:
+        if by_storage:
+            storage = tensor.untyped_storage()._cdata
+            start = tensor.storage_offset() * tensor.element_size()
+        else:
+            storage, start = 0, tensor.data_ptr()
+        spans.append((storage, start, start + tensor.numel() * tensor.element_size()))
+    spans.sort()
+    for (storage, _, stop), (other, start, _) in zip(spans, spans[1:], strict=False):
         if storage == other and start < stop:
             raise ValueError(
                 f"{operation} tensors must not share elements: pass each tensor once"
