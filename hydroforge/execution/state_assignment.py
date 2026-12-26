@@ -160,7 +160,6 @@ def _assign(
     halo_tensors: tuple[torch.Tensor, ...] = (),
 ) -> None:
     from hydroforge.execution.session import ModelRuntime
-    from hydroforge.parallel.halo import MAX_FIELDS
 
     with torch.no_grad():
         copy_tensor_inputs(targets)
@@ -169,11 +168,7 @@ def _assign(
             halo = runtime.halo
             if halo is not None:
                 layouts = [runtime.halo_layout(tensor) for tensor in halo_tensors]
-                for start in range(0, len(halo_tensors), MAX_FIELDS):
-                    stop = start + MAX_FIELDS
-                    halo.exchange(
-                        halo_tensors[start:stop], layouts[start:stop], "mirror"
-                    )
+                halo.exchange(halo_tensors, layouts, "mirror")
 
 
 def assign_state(model: Any, values: Mapping[str, torch.Tensor]) -> None:

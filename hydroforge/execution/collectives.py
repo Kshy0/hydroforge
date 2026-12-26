@@ -28,7 +28,7 @@ each launch. Eagerly, only the peer-to-peer kernels replace the collective.
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from contextlib import nullcontext
 from dataclasses import dataclass
 from typing import Any, Literal
@@ -37,6 +37,7 @@ import torch
 import torch.distributed as dist
 from pydantic import Field, PrivateAttr, model_validator
 
+from hydroforge.core.devices import memory_start
 from hydroforge.core.identity import digest63
 from hydroforge.core.validation import HydroForgeModel
 from hydroforge.execution.channel import (
@@ -146,24 +147,14 @@ def _reject_overlap(batch: Sequence[torch.Tensor], *, operation: str) -> None:
 
     if len(batch) < 2:
         return
-    # Two independent from_numpy/frombuffer calls can wrap the same bytes
-    # with distinct storage objects: on CPU and CUDA, contiguous tensors on
-    # one device have directly comparable, half-open address ranges. An MPS
-    # data_ptr is its Metal buffer's handle, not an address (handles of
-    # separate buffers lie a few hundred bytes apart), so there the storage
-    # identifies the memory and offsets locate the bytes.
-    by_storage = batch[0].device.type == "mps"
+    # Contiguous tensors occupy comparable, half-open ranges of one memory.
     spans = []
     for tensor in batch:
-        if by_storage:
-            storage = tensor.untyped_storage()._cdata
-            start = tensor.storage_offset() * tensor.element_size()
-        else:
-            storage, start = 0, tensor.data_ptr()
-        spans.append((storage, start, start + tensor.numel() * tensor.element_size()))
+        memory, start = memory_start(tensor)
+        spans.append((memory, start, start + tensor.numel() * tensor.element_size()))
     spans.sort()
-    for (storage, _, stop), (other, start, _) in zip(spans, spans[1:], strict=False):
-        if storage == other and start < stop:
+    for (memory, _, stop), (other, start, _) in zip(spans, spans[1:], strict=False):
+        if memory == other and start < stop:
             raise ValueError(
                 f"{operation} tensors must not share elements: pass each tensor once"
             )
@@ -337,7 +328,8 @@ def _run_validated_batch(
     if execution is None:
         raise RuntimeError(
             "HydroForge collectives may be called only from model code: a "
-            "managed step, initialize_model_state or a @between_steps method"
+            "managed step, initialize_model_state, a @between_steps method or "
+            "an update_structure hook"
         )
     runtime = execution.runtime
     _code, op = _REDUCTIONS[reduction]
@@ -409,9 +401,13 @@ def _device_reduction(request: _CollectiveRequest) -> tuple[Any, str] | None:
     ):
         return None
     recording = recording_sink() is not None
-    if recording and not all(execution.is_model_tensor(tensor) for tensor in tensors):
+    if recording and (
+        execution.executor.name == "eager"
+        or not all(execution.is_model_tensor(tensor) for tensor in tensors)
+    ):
         # A recorded kernel binds model tensors; temporaries keep the
-        # recorded collective.
+        # recorded collective, and so do eager steps, which capture nothing
+        # and may carry gradients the replay must reject.
         return None
     environment = _batch_environment(
         execution.runtime.plan.parallel,
@@ -431,12 +427,22 @@ def _device_reduction(request: _CollectiveRequest) -> tuple[Any, str] | None:
     return reducer, transport
 
 
+def _reject_gradients(operation: str, tensors: Iterable[torch.Tensor]) -> None:
+    if torch.is_grad_enabled() and any(tensor.requires_grad for tensor in tensors):
+        raise ValueError(
+            f"{operation}_ is not differentiable: autograd would keep the "
+            "gradient of this rank's value; detach the tensor, or reduce it with "
+            "an autograd function"
+        )
+
+
 def _submit_collective(request: _CollectiveRequest) -> None:
     execution = ACTIVE_MODEL.get()
     if execution is not None and execution.runtime.plan.world_size == 1:
         # One rank: every reduction is the identity, so nothing is recorded
         # and a substep loop stays one captured graph.
         return
+    _reject_gradients(request.operation, request.tensors)
     device = _device_reduction(request)
     recorder = recording_sink()
     if recorder is not None and request.scope == "ensemble":
@@ -477,8 +483,13 @@ def launch_recorded_collective_batch(
     destination: int | None,
     scope: ParallelAxis = "spatial",
 ) -> None:
-    """Replay one compiled batch without repeating its tensor ABI checks."""
+    """Replay one compiled batch without repeating its tensor ABI checks.
 
+    The recording ran without autograd, so only here do temporaries of a
+    differentiable step show that they carry gradients.
+    """
+
+    _reject_gradients(operation, tensors)
     _run_validated_batch(
         tensors,
         abis,

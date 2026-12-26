@@ -8,7 +8,7 @@
 
 Every storage read passes ``ingest`` once: masked and NaN values follow the
 dataset's missing-value policy, infinities are always rejected, and negative
-values are clipped on request.  ``convert`` then aggregates, applies a unit
+values are clipped on request.  Zero means zero in the converted units.  ``convert`` then aggregates, applies a unit
 factor in float64 and narrows to the output dtype, range-checking only where a
 step can leave the source range.  Values reaching a model were checked here,
 so sharding on the device needs no second pass.
@@ -31,6 +31,12 @@ AggregationMethod = Literal["mean", "max", "min", "sum"]
 _BLOCK_ELEMENTS = 1 << 22
 
 
+def source_zero(unit_factor: float, unit_scale: float, unit_offset: float) -> float:
+    """The source value a unit conversion turns into zero (0 degC is 273.15 K)."""
+
+    return -unit_offset / unit_scale * unit_factor if unit_offset != 0.0 else 0.0
+
+
 def ingest(
     raw: np.ndarray,
     *,
@@ -38,13 +44,16 @@ def ingest(
     missing: MissingPolicy,
     clip_negative: bool,
     label: str,
+    zero: float = 0.0,
 ) -> np.ndarray:
     """Apply the missing-value policy and the non-finite check to one read.
 
-    ``raw`` is never modified in place: extension readers may return views of
-    storage they keep.
+    ``zero`` is the source value missing data becomes and clipping stops at
+    (:func:`source_zero`). ``raw`` is never modified in place: extension
+    readers may return views of storage they keep.
     """
 
+    filled = None
     if np.ma.isMaskedArray(raw):
         mask = np.ma.getmaskarray(raw)
         if mask.any():
@@ -53,6 +62,7 @@ def ingest(
             # Fill in the source dtype so unmasked integers retain their exact
             # values until the checked floating-point conversion.
             raw = raw.filled(0)
+            filled = mask
         else:
             raw = raw.data
     values = np.asarray(raw)
@@ -69,10 +79,16 @@ def ingest(
                 if missing == "error":
                     raise ValueError(f"{label} contains missing or non-finite values")
                 values = np.where(nan, values.dtype.type(0), values)
+                filled = nan if filled is None else filled | nan
             if np.isinf(values).any():
                 raise ValueError(f"{label} contains non-finite values")
+    if zero != 0.0 and (filled is not None or clip_negative):
+        # The source dtype may not hold ``zero`` exactly.
+        values = as_float64(values, label=label)
+        if filled is not None:
+            values[filled] = zero
     if clip_negative:
-        values = np.maximum(values, 0)
+        values = np.maximum(values, zero if zero != 0.0 else 0)
     return values
 
 

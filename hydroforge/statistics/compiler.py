@@ -57,6 +57,8 @@ class CompiledStatistics:
 
     ``function(states, block_size, phase)`` runs one sample; a negative
     ``phase`` reads the sample phase from device controls.
+    ``gated`` tells whether some kernels run at certain phases only, so that
+    phase 0, of a substep neither first nor last, launches fewer of them.
     ``settle(states, phase)`` folds a close without a sample whose ``phase``
     the runtime has also written to the device controls; it is ``None``
     without compound statistics.  ``requests(states, block_size)``
@@ -68,6 +70,7 @@ class CompiledStatistics:
     settle: Callable[..., None] | None
     module: object | None
     saved_kernel_file: Path | None
+    gated: bool = False
     generated_modules: tuple[tuple[str, str], ...] = ()
     requests: Callable[..., tuple[CompileRequest, ...]] = _no_requests
     close: Callable[[], None] = _no_close
@@ -86,6 +89,7 @@ def _to_ir_kernels(
             scalars=kernel.scalars,
             extent=kernel.extent,
             phase_mask=kernel.phase_mask,
+            lanes=kernel.lanes,
         )
         for kernel in kernels
     )
@@ -178,9 +182,10 @@ def compile_statistics_program(
         implies=_implies,
         phase_control=CONTROL_PHASE,
         sample_phases=SAMPLE_PHASES,
-        compile_torch_update=not any(
-            group.output_index is None for group in plan.groups
-        ),
+        # On the CPU torch.compile needs a host C++ compiler: whole fields, which
+        # run as few long operations, do without it there.
+        compile_torch_update=context.device.type in {"cuda", "xpu"}
+        or not any(group.output_index is None for group in plan.groups),
         physics=False,
         name_prefix="hydroforge_statistics",
         rank=context.rank,
@@ -192,6 +197,7 @@ def compile_statistics_program(
         settle=compiled.settle,
         module=compiled.module,
         saved_kernel_file=compiled.saved_kernel_file,
+        gated=any(kernel.phase_mask is not None for kernel in kernels),
         generated_modules=compiled.generated_modules,
         requests=compiled.requests,
         close=compiled.close,

@@ -139,11 +139,11 @@ class ModelExecution:
 
     @contextmanager
     def model_call(self) -> Iterator[None]:
-        """The scope of model code: initialization, managed steps and
-        between-steps methods. Registered kernels bind to this model,
-        collectives agree through its rank channel, and torch float32 matrix
-        products follow its compute tier (TF32 for ``tf32``, IEEE
-        otherwise)."""
+        """The scope of model code: initialization, managed steps,
+        between-steps methods and structure hooks. Registered kernels bind to
+        this model, collectives agree through its rank channel, and torch
+        float32 matrix products follow its compute tier (TF32 for ``tf32``,
+        IEEE otherwise)."""
 
         token = ACTIVE_MODEL.set(self)
         try:

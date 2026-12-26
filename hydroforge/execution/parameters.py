@@ -26,7 +26,7 @@ import torch
 from hydroforge.compiler.parameters import validate_set_targets
 from hydroforge.contracts.fields import concrete_tensor_dtype
 from hydroforge.contracts.parameters import ParameterValue, validate_parameter_scalar
-from hydroforge.core.devices import devices_match
+from hydroforge.core.devices import devices_match, memory_start
 from hydroforge.core.errors import ResourceCleanupError
 from hydroforge.declare.computed_cache import (
     ComputedCache,
@@ -399,7 +399,12 @@ class LocalParameterCompiler:
         lookup = self._target_id_lookups.get((id_field.qualified, group))
         if lookup is None:
             lookup = self._target_id_lookup(
-                id_field, id_name=id_name, local_rows=local_rows
+                id_field,
+                id_name=id_name,
+                local_rows=local_rows,
+                ghost_rows=None
+                if group is None
+                else self.runtime.partition.ghost_indices(group),
             )
             self._target_id_lookups[(id_field.qualified, group)] = lookup
         if lookup.local_extent != local_shape[index_axis]:
@@ -442,7 +447,11 @@ class LocalParameterCompiler:
         *,
         id_name: str,
         local_rows: np.ndarray | None,
+        ghost_rows: np.ndarray | None = None,
     ) -> _TargetIdLookup:
+        """``ghost_rows``: global rows stored after the owned ``local_rows``,
+        whose copies take every change their owners do."""
+
         runtime = self.runtime
         local_id_tensor = getattr(self.payloads[id_field.module], id_field.name)
         if not isinstance(local_id_tensor, torch.Tensor):
@@ -477,10 +486,12 @@ class LocalParameterCompiler:
         prepared_global_indices = lookup.global_indices(
             local_id_values.astype(sorted_ids.dtype, copy=False)
         )
-        owned = np.zeros(sorted_ids.size, dtype=bool)
-        owned[local_rows] = True
+        stored = np.zeros(sorted_ids.size, dtype=bool)
+        stored[local_rows] = True
+        if ghost_rows is not None:
+            stored[ghost_rows] = True
         if np.any(prepared_global_indices < 0) or not np.all(
-            owned[prepared_global_indices]
+            stored[prepared_global_indices]
         ):
             raise ValueError(
                 f"prepared parameter target ID field {id_name!r} contains IDs "
@@ -603,15 +614,17 @@ def _tensor_byte_ranges(
 ) -> tuple[tuple[int, int], ...]:
     """Exact occupied byte intervals, including offsets and selected rows.
 
-    Model parameters are contiguous. Keep a strided fallback for resident
-    aliases so a shared allocation alone never implies overlapping values.
-    This is cold-path validation, never part of a recorded numerical kernel.
+    They compare between tensors of one device and one memory
+    (:func:`~hydroforge.core.devices.memory_start`). Model parameters are
+    contiguous. Keep a strided fallback for resident aliases so a shared
+    allocation alone never implies overlapping values. This is cold-path
+    validation, never part of a recorded numerical kernel.
     """
 
     if tensor.numel() == 0:
         return ()
     size = tensor.element_size()
-    pointer = tensor.data_ptr()
+    _memory, pointer = memory_start(tensor)
     if tensor.is_contiguous():
         if indices is None:
             return ((pointer, pointer + tensor.numel() * size),)
@@ -672,7 +685,8 @@ def _validate_resident_sets(items, replacements=None) -> None:
         current = getattr(item.module, item.attr_name)
         tensor = replacements.get(id(current), current)
         ranges = _tensor_byte_ranges(tensor, item.indices, item.index_axis)
-        previous = groups.setdefault((item.start_time, tensor.device), [])
+        memory = memory_start(tensor)[0]
+        previous = groups.setdefault((item.start_time, tensor.device, memory), [])
         if any(_ranges_overlap(ranges, other) for other in previous):
             raise ValueError(
                 f"parameter {item.variable_name!r} has overlapping SET "
@@ -909,14 +923,15 @@ class ParameterPlanRuntime:
         for qualified, (module, name, _metadata) in declared.items():
             value = module.__dict__.get(name)
             if isinstance(value, torch.Tensor):
-                resident[qualified] = (value.device, _tensor_byte_ranges(value))
+                memory = (value.device, memory_start(value)[0])
+                resident[qualified] = (memory, _tensor_byte_ranges(value))
         aliases = {name: {name} for name in resident}
         names = tuple(resident)
         for index, name in enumerate(names):
-            device, ranges = resident[name]
+            memory, ranges = resident[name]
             for other in names[:index]:
-                other_device, other_ranges = resident[other]
-                if device == other_device and _ranges_overlap(ranges, other_ranges):
+                other_memory, other_ranges = resident[other]
+                if memory == other_memory and _ranges_overlap(ranges, other_ranges):
                     aliases[name].add(other)
                     aliases[other].add(name)
         # Publish only a complete graph; a failed discovery remains retryable.

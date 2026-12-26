@@ -857,6 +857,8 @@ def _commit_structural_update(
         _synchronize(runtime.plan.device)
         runtime.execution.invalidate()
         mutated = True
+        # Cached exchanges address the storage set_ replaces.
+        runtime._close_remaps()
         with torch.inference_mode():
             for current, replacement in pairs:
                 if id(current) in content_ids:

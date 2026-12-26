@@ -360,9 +360,16 @@ def _fingerprint(value: Any, aliases: dict[int, Any]) -> Any:
 class OperatorProgram:
     """One ordered, fully bound substep operator list."""
 
-    def __init__(self, operators: list[Any], *, eager: bool = False) -> None:
+    def __init__(
+        self,
+        operators: list[Any],
+        *,
+        eager: bool = False,
+        exchanges_halo: bool = False,
+    ) -> None:
         self.operators = tuple(operators)
         self.eager = eager
+        self.exchanges_halo = exchanges_halo
         self._validate_temporary_uses()
         self.mutated_tensors = tuple(
             dict.fromkeys(
@@ -1059,6 +1066,7 @@ class OperatorRecording:
             program = OperatorProgram(
                 self.recorder.operators,
                 eager=self.recorder.execution.executor.name == "eager",
+                exchanges_halo=self.recorder.halo_schedule.exchanges,
             )
             if self.recorder.scope_kind != "generic" and not program.operators:
                 raise SubstepCompileError(

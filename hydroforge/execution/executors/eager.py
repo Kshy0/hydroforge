@@ -102,6 +102,33 @@ class EagerAdaptive:
         pass
 
 
+def host_predicate(loop: Any, iterate: Callable[[], None]) -> None:
+    """Run a predicate loop whose iterations the host launches one by one,
+    reading the continue flag after each."""
+
+    loop.reset()
+    channel = getattr(loop, "sync_channel", None)
+    if channel is None:
+        while True:
+            iterate()
+            if int(loop.continue_flag.item()) == 0:
+                return
+    # Spatial groups (ensemble partitions) iterate independently. One
+    # that finishes stops updating its state and keeps taking part in
+    # the decisions until no group continues, so a failure reaches it.
+    # A body reducing across the ensemble raises if the groups disagree.
+    active = pending = True
+    while pending:
+        if active:
+            iterate()
+            active, pending = channel.predicate_continue(
+                int(loop.continue_flag.item()) != 0,
+                coupled=loop.ensemble_coupled,
+            )
+        else:
+            pending = channel.predicate_wait()
+
+
 class EagerPredicate:
     """Launch a predicate loop's torch iterations until its flag clears."""
 
@@ -111,28 +138,7 @@ class EagerPredicate:
         self.loop = loop
 
     def run(self) -> None:
-        loop = self.loop
-        loop.reset()
-        channel = getattr(loop, "sync_channel", None)
-        if channel is None:
-            while True:
-                loop.iterate()
-                if int(loop.continue_flag.item()) == 0:
-                    return
-        # Spatial groups (ensemble partitions) iterate independently. One
-        # that finishes stops updating its state and keeps taking part in
-        # the decisions until no group continues, so a failure reaches it.
-        # A body reducing across the ensemble raises if the groups disagree.
-        active = pending = True
-        while pending:
-            if active:
-                loop.iterate()
-                active, pending = channel.predicate_continue(
-                    int(loop.continue_flag.item()) != 0,
-                    coupled=loop.ensemble_coupled,
-                )
-            else:
-                pending = channel.predicate_wait()
+        host_predicate(self.loop, self.loop.iterate)
 
     def close(self) -> None:
         pass

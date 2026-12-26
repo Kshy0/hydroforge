@@ -65,9 +65,14 @@ class ModelResults:
                     f"declared outputs: {listed}"
                 )
         if retained and output.config.sink != "memory":
+            config = output.config
+            label = {"netcdf": "NetCDF", "zarr": "Zarr", "adios2": "ADIOS2"}[
+                config.sink
+            ]
+            target = config.zarr.store_url if config.sink == "zarr" else None
             raise ValueError(
                 'in-memory results require OutputConfig(sink="memory"); this '
-                f"model writes NetCDF output under {output.directory}"
+                f"model writes {label} output under {target or output.directory}"
             )
         runtime = ModelRuntime.of(model)
         what = f"{type(model).__name__}.results"
@@ -143,9 +148,14 @@ class ModelResults:
         return 0 if statistics is None else statistics.get_time_index()
 
     def reset(self) -> None:
-        """Restart the output timeline and drop retained results."""
+        """Restart the output timeline: drop retained results and open windows.
+
+        Samples of a window that has not finished are discarded too, so the
+        next window holds only what is sampled after this call. ``drain``
+        releases results and keeps the timeline.
+        """
 
         statistics = self._statistics()
         if statistics is not None:
             self._retained()
-            statistics.reset_time_index()
+            statistics.restart()

@@ -34,8 +34,8 @@ from hydroforge.data.datasets.timeline import (
     TimelineScan,
     probe_calendar,
 )
-from hydroforge.data.datasets.values import AggregationMethod, convert
-from hydroforge.io.files import FileInspection, SourceFiles
+from hydroforge.data.datasets.values import AggregationMethod, convert, source_zero
+from hydroforge.io.files import Inspection, Sources
 
 if TYPE_CHECKING:
     from hydroforge.data.datasets.exported import ExportedDataset
@@ -60,7 +60,7 @@ TimeAggregation = (
 class NetCDFStore:
     """Identities, layout and compiled timeline of one NetCDF variable."""
 
-    files: SourceFiles
+    files: Sources
     layout: StorageLayout
     timeline: NetCDFTimeline
     unit_factor: float
@@ -74,6 +74,10 @@ class NetCDFStore:
     @property
     def converts_units(self) -> bool:
         return (self.unit_factor, self.unit_scale, self.unit_offset) != (1.0, 1.0, 0.0)
+
+    @property
+    def source_zero(self) -> float:
+        return source_zero(self.unit_factor, self.unit_scale, self.unit_offset)
 
     def finish(
         self, values: np.ndarray, *, out_dtype: str, label: str
@@ -194,11 +198,12 @@ def scan_storage(
     dataset: NetCDFDataset | ExportedDataset,
     domain: TemporalDomain,
     layout: StorageLayout,
-    inspection: FileInspection,
+    inspection: Inspection,
     *,
     storage_offset: timedelta | Sequence[timedelta],
     inspect_variable: Callable[[Any, Path], None],
     resolve_offsets: Callable[[timedelta], Sequence[timedelta]] | None = None,
+    group: str | None = None,
 ) -> tuple[TimelineScan, TemporalDomain]:
     """Bind the domain to the storage calendar and scan the files it needs.
 
@@ -227,7 +232,12 @@ def scan_storage(
     width = None if dataset.time_aggregation is None else dataset.time_interval
     required = _storage_times(domain, storage_offset)
     calendar = probe_calendar(
-        inspection, layout, dataset.var_name, required, support_width=width
+        inspection,
+        layout,
+        dataset.var_name,
+        required,
+        support_width=width,
+        group=group,
     )
     # A declared standard calendar also reads proleptic Gregorian files (and
     # vice versa): both label every post-1582 date identically.
@@ -255,6 +265,7 @@ def scan_storage(
         template=type(domain.start),
         inspect_variable=inspect_variable,
         reference=domain.start,
+        group=group,
     )
     if resolve_offsets is not None:
         interval = scan.probe_interval(required, support_width=width)
@@ -274,7 +285,7 @@ def storage_chunk_len(
     declared: int | None,
     domain: TemporalDomain,
     layout: StorageLayout,
-    inspection: FileInspection,
+    inspection: Inspection,
     scan: TimelineScan,
     *,
     storage_offset: timedelta,

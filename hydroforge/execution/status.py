@@ -70,6 +70,7 @@ class _Status:
 
     def describe(self, words: list[int]) -> str:
         failures, code, *info = words
+        failures %= 2**32  # kernels count in int32, which wraps
         meaning = dict(self.errors).get(code, f"undeclared error code {code}")
         values = "".join(
             f", {name}={value}" for name, value in zip(self.info, info, strict=True)
@@ -221,7 +222,7 @@ class DeviceStatus:
 
         for offset, status in zip(self.offsets, self.statuses, strict=True):
             own = words[offset : offset + status.tensor.numel()]
-            if own[0]:
+            if own[0] or own[1]:  # the count may wrap to zero, the code stays
                 error = DeviceStatusError(
                     f"kernels reported a fatal condition on rank {self.rank}: "
                     + status.describe(own)

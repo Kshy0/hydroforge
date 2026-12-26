@@ -36,6 +36,7 @@ from hydroforge.core.arrays import (
     canonical_floating_array,
     canonical_ids,
     find_indices_in,
+    has_duplicates,
     positive_finite_float64,
 )
 from hydroforge.core.naming import validate_netcdf_name, validate_safe_path_component
@@ -306,7 +307,7 @@ def build_cama_mapping(
                 dataset.variables["catchment_id"][...],
                 label="parameter catchment_id",
             )
-        if np.unique(target_ids).size != target_ids.size:
+        if has_duplicates(target_ids):
             raise ValueError("parameter catchment_id must be unique")
         present = find_indices_in(target_ids, catchment_id) >= 0
         if not np.all(present):

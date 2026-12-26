@@ -51,7 +51,8 @@ inline Value renorm(Value a) { return zero(a) ? a : two_sum(a.hi, a.lo); }
 inline Value scale(Value a, int e) {
     if (!isfinite(a) || zero(a)) return a;
     float h = metal::ldexp(a.hi, e);
-    if (!metal::isfinite(h)) return {h, 0.0f};
+    // A leading limb that underflows keeps its sign, as binary64 does.
+    if (!metal::isfinite(h) || h == 0.0f) return {h, 0.0f};
     return two_sum(h, metal::ldexp(a.lo, e));
 }
 inline Value add(Value a, Value b) {

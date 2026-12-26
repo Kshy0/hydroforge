@@ -57,9 +57,11 @@ def prefetch_to_device(
 ):
     """Yield batches with one lookahead transfer; close the iterator on early exit.
 
-    Pinned DataLoader tensors enable overlap. The byte limit controls the
-    lookahead batch, not model state or the caller's retained outputs.
-    Oversized batches use the synchronous path without lookahead.
+    Pinned DataLoader tensors enable overlap; ``batches`` must not refill the
+    tensors of a batch it already yielded, whose copy may still be running.
+    The byte limit controls the lookahead batch, not model state or the
+    caller's retained outputs. Oversized batches use the synchronous path
+    without lookahead.
     """
 
     device = torch.device(device)

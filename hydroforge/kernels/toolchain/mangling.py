@@ -92,22 +92,30 @@ class _Demangler:
         self.take()  # 'I'
         arguments = []
         while self.peek() != "E":
-            code = self.peek()
-            if code == "L":
-                end = self.text.index("E", self.position)
-                arguments.append(("literal", self.text[self.position + 1 : end]))
-                self.position = end + 1
-            elif code == "J":
-                self.take()
-                while self.peek() != "E":
-                    arguments.append(self.type())
-                self.take()
-            elif code == "X" or code == "":
-                raise _Unsupported("template expression argument")
-            else:
-                arguments.append(self.type())
+            arguments.append(self.template_argument())
         self.take()  # 'E'
         return arguments
+
+    def template_argument(self) -> tuple:
+        code = self.peek()
+        if code == "L":
+            self.take()
+            # The type may contain an ``E`` of its own and be a later substitution.
+            kind = self.type()
+            end = self.text.index("E", self.position)
+            value = self.text[self.position : end]
+            self.position = end + 1
+            return ("literal", kind, value)
+        if code == "J":
+            self.take()
+            members = []
+            while self.peek() != "E":
+                members.append(self.template_argument())
+            self.take()
+            return ("pack", tuple(members))
+        if code == "X" or code == "":
+            raise _Unsupported("template expression argument")
+        return self.type()
 
     def name(self, *, is_type: bool) -> tuple[tuple, list | None]:
         """Parse a name; return it and its template arguments, if any."""

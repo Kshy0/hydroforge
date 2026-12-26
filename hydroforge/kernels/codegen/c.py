@@ -81,6 +81,29 @@ template <> __device__ inline double hf_min<double>(double a, double b) { if (is
 template <typename T> __device__ inline T hf_weighted_mean(T old_v, T old_w, T value, T weight) { T new_w = old_w + weight; if (!isfinite(new_w) && isfinite(old_w) && isfinite(weight)) { old_w = old_w * T(0.5); weight = weight * T(0.5); new_w = old_w + weight; } T ratio = weight / new_w; T incremental = old_v + (value - old_v) * ratio; return isfinite(incremental) ? incremental : old_v * (old_w / new_w) + value * ratio; }
 // Python's remainder: the sign of the divisor.
 template <typename T> __device__ inline T hf_py_mod(T a, T b) { T r = fmod(a, b); return (r != T(0) && ((r < T(0)) != (b < T(0)))) ? r + b : r; }
+// Sorted scatter indices send runs of neighbouring lanes to one target. Each
+// run of a warp sums in pairs and its first lane adds the result: one atomic
+// per target instead of a queue of 32.
+template <typename T> __device__ inline void hf_atomic_add(T* target, T value) {
+#if !defined(__HIPCC_RTC__)
+    const unsigned lanes = __activemask();
+    const unsigned lane = threadIdx.x & 31u;
+    const unsigned long long key = reinterpret_cast<unsigned long long>(target);
+    // Bit i: lanes i and i + 1 add to one target.
+    const bool next = __shfl_down_sync(lanes, key, 1) == key && lane < 31u;
+    const unsigned joined = __ballot_sync(lanes, next) & (lanes >> 1);
+    if (joined) {
+        const unsigned before = lane ? __clz(~(joined << (32u - lane))) : 0u;
+        const unsigned after = __ffs(~(joined >> lane)) - 1;
+        for (unsigned step = 1u; __any_sync(lanes, after >= step); step <<= 1) {
+            const T other = __shfl_down_sync(lanes, value, step);
+            if (after >= step && !(before & (2u * step - 1u))) value += other;
+        }
+        if (before) return;
+    }
+#endif
+    atomicAdd(target, value);
+}
 """
 
 _MSL_PRELUDE = """\
@@ -520,7 +543,7 @@ CUDA = CPrinter(
             "set_conditional": "cudaGraphSetConditional",
         },
         cast="static_cast<{type}>({value})",
-        atomic_add="atomicAdd({pointer}, {value})",
+        atomic_add="hf_atomic_add({pointer}, {value})",
         thread_index="(int64_t(blockIdx.x) * blockDim.x + threadIdx.x)",
         prelude=_CUDA_PRELUDE,
         nan=lambda spelled: f"static_cast<{spelled}>(NAN)",
@@ -535,6 +558,7 @@ CUDA = CPrinter(
                 "hf_min",
                 "hf_weighted_mean",
                 "hf_py_mod",
+                "hf_atomic_add",
             )
         ),
     )

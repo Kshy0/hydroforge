@@ -52,7 +52,7 @@ import ctypes
 import math
 import re
 from collections import Counter
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from functools import partial
 from hashlib import sha256
@@ -895,6 +895,42 @@ def _mask(members: tuple[str, ...], values: Mapping[str, Any]) -> int:
     return sum(1 << bit for bit, member in enumerate(members) if values[member])
 
 
+def _program_options(source: CudaSource) -> tuple[str, ...]:
+    """The runtime-compiler options of a physics program of ``source``."""
+
+    options = source.options
+    if source.toolkit_headers:
+        toolkit = rtc.toolkit_include_options()
+        if not toolkit:
+            raise RuntimeError(
+                "toolkit_headers needs the CUDA toolkit's include directory "
+                "(set CUDA_HOME); none was found"
+            )
+        options = (*options, *toolkit)
+    return rtc.program_options(options, physics=True)
+
+
+def cuda_functions(
+    source: CudaSource, *kernels: str, block: int | tuple[int, ...], name: str
+) -> tuple[Callable[..., None], ...]:
+    """Hand-written kernels for code outside a model, such as a training loop.
+
+    ``kernels`` are C++ name expressions of ``__global__`` functions of ``source``,
+    compiled together as the program ``name`` when one is first launched. Each
+    becomes a function ``launch(blocks, *arguments)`` that enqueues ``blocks`` blocks
+    of ``block`` threads on the current stream of its tensors' device. Tensors are
+    passed by address, whatever their strides (``None`` is a null pointer), ints as
+    ``int`` and floats as ``double``. Nothing is bound ahead, so every launch may take
+    other tensors; the first one with new argument types checks them. As for torch
+    operations, a tensor of another stream needs ``record_stream``. A model's
+    kernels are :class:`CudaKernel` declarations instead, which bind and record.
+    """
+
+    program = rtc.RtcProgram(source.read(), _program_options(source), name)
+    request = rtc.RtcRequest(program, kernels)
+    return tuple(rtc.direct_launcher(request, kernel, block) for kernel in kernels)
+
+
 class _CudaImplementation(KernelImplementation):
     """One validated :class:`CudaKernel` on a resolved spec."""
 
@@ -1008,16 +1044,7 @@ class _CudaImplementation(KernelImplementation):
             if declaration.check is None
             else named_parameters(spec, declaration.check)
         )
-        source_options = declaration.source.options
-        if declaration.source.toolkit_headers:
-            toolkit = rtc.toolkit_include_options()
-            if not toolkit:
-                raise RuntimeError(
-                    "toolkit_headers needs the CUDA toolkit's include directory "
-                    "(set CUDA_HOME); none was found"
-                )
-            source_options = (*source_options, *toolkit)
-        self.options = rtc.program_options(source_options, physics=True)
+        self.options = _program_options(declaration.source)
         self._programs: dict[tuple[str, ...], rtc.RtcProgram] = {}
 
     @property
@@ -1273,6 +1300,7 @@ __all__ = [
     "blocks",
     "boolean",
     "ctype",
+    "cuda_functions",
     "float32",
     "float64",
     "int32",

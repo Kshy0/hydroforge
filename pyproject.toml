@@ -15,7 +15,7 @@ authors = [
 ]
 dependencies = [
     "pydantic>=2",
-    "torch",
+    "torch>=2.14",
     "netCDF4",
     "numpy",
     "numba",
@@ -39,14 +39,21 @@ namespaces = false
 
 [tool.setuptools.package-data]
 "hydroforge.kernels.toolchain" = ["*.mm"]
-"hydroforge.kernels" = ["float32x2.metal", "emulated.metal"]
+"hydroforge.kernels" = ["float32x2.metal", "emulated.metal", "slots.cuh"]
 "hydroforge.parallel" = ["*.cu", "*.cuh"]
 
 [tool.setuptools.exclude-package-data]
 "*" = ["__pycache__/*", "*.py[cod]"]
 
 [project.optional-dependencies]
+triton = ["triton>=3.8"]
 dev = ["ipykernel", "matplotlib", "ipympl", "pandas", "pytest", "ruff>=0.15"]
+zarr = ["zarr>=3.1", "numcodecs>=0.14"]
+zarr-cloud = ["zarr>=3.1", "numcodecs>=0.14", "obstore>=0.5"]
+adios2 = ["adios2>=2.10"]
+
+[project.entry-points."xarray.backends"]
+hydroforge-bp5 = "hydroforge.io.adios2.xarray_backend:HydroForgeBP5Backend"
 
 [tool.ruff]
 target-version = "py311"

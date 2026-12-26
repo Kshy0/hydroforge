@@ -36,6 +36,7 @@ table.
 
 from __future__ import annotations
 
+import copy
 from dataclasses import dataclass
 from datetime import timedelta
 from typing import Any
@@ -129,7 +130,6 @@ class PointClockTimeline:
                 f"day; the longest lasts {timedelta(seconds=longest)}"
             )
         self.calendar = schedule.calendar
-        self.start_seconds = self.seconds_of(start, label="the schedule start")
         self.end_seconds = self.seconds_of(schedule.end, label="the schedule end")
         order = np.argsort(np.asarray(clock.ids, dtype=np.int64), kind="stable")
         self.ids = np.asarray(clock.ids, dtype=np.int64)[order]
@@ -148,17 +148,40 @@ class PointClockTimeline:
         # of the first (last) main step, or the next (previous) one when a
         # step of the same length before (after) it would fall in it too.
         first = schedule._step_at_trusted(self.num_spinup_steps)
-        last = schedule._step_at_trusted(self.num_spinup_steps + self.num_main_steps - 1)
-        s0, e0 = (self.seconds_of(t, label="the first step") for t in (first.start, first.end))
-        s1, e1 = (self.seconds_of(t, label="the last step") for t in (last.start, last.end))
-        self.first_dates = {c: self.date(s0, e0, c) for c in self.classes}
+        last = schedule._step_at_trusted(
+            self.num_spinup_steps + self.num_main_steps - 1
+        )
+        self._start(
+            *(
+                self.seconds_of(t, label="the first step")
+                for t in (first.start, first.end)
+            )
+        )
+        s1, e1 = (
+            self.seconds_of(t, label="the last step") for t in (last.start, last.end)
+        )
         self.last_dates = {c: self.date(s1, e1, c) for c in self.classes}
-        self.first_whole = {
-            c: d + (self.date(2 * s0 - e0, s0, c) == d) for c, d in self.first_dates.items()
-        }
         self.last_whole = {
-            c: d - (self.date(e1, 2 * e1 - s1, c) == d) for c, d in self.last_dates.items()
+            c: d - (self.date(e1, 2 * e1 - s1, c) == d)
+            for c, d in self.last_dates.items()
         }
+
+    def _start(self, start: int, end: int) -> None:
+        """Begin the run with the step ``[start, end)``."""
+
+        self.start_seconds = start
+        self.first_dates = {c: self.date(start, end, c) for c in self.classes}
+        self.first_whole = {
+            c: d + (self.date(2 * start - end, start, c) == d)
+            for c, d in self.first_dates.items()
+        }
+
+    def starting(self, start: int, end: int) -> PointClockTimeline:
+        """The same clock for a run whose first step is ``[start, end)``."""
+
+        timeline = copy.copy(self)
+        timeline._start(start, end)
+        return timeline
 
     # Points.
 
@@ -198,7 +221,9 @@ class PointClockTimeline:
         index = schedule_index - self.num_spinup_steps
         return index if index >= 0 else None
 
-    def controls(self, start: int, end: int, previous: int | None) -> tuple[int, int, int]:
+    def controls(
+        self, start: int, end: int, previous: int | None
+    ) -> tuple[int, int, int]:
         """The ring base, doubled midpoint and previous sampled doubled
         midpoint of the step ``[start, end)``, after its midpoint's UTC
         midnight (see the module docstring)."""
@@ -325,7 +350,9 @@ class PointClockState:
                 weight = self.weights.pop((date, seconds), 0)
                 weights[seconds] = float(weight)
                 if not (
-                    timeline.first_whole[seconds] <= date <= timeline.last_whole[seconds]
+                    timeline.first_whole[seconds]
+                    <= date
+                    <= timeline.last_whole[seconds]
                 ):
                     incomplete.add(seconds)
                     missing.add(seconds)

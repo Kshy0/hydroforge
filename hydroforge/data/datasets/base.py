@@ -360,7 +360,13 @@ class ForcingDataset(HydroForgeModel, ABC):
             missing=self.missing,
             clip_negative=self.clip_negative,
             label=label,
+            zero=self._source_zero(),
         )
+
+    def _source_zero(self) -> float:
+        """The stored value :meth:`_convert` turns into zero."""
+
+        return 0.0
 
     def _convert(self, values: np.ndarray) -> np.ndarray | dict[str, np.ndarray]:
         """Narrow one ingested read to ``out_dtype``; storage leaves override."""

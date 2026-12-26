@@ -454,8 +454,11 @@ class _Fixed:
     """Replay a fixed loop in batches, with a separate final-tail graph.
 
     Eight iterations amortize host launches without capturing a graph for
-    every dynamic loop count. Each statistics binding has at most three
-    graphs: one iteration, one batch, and the optional final iteration.
+    every dynamic loop count. Each statistics binding has at most four
+    graphs: one iteration, one batch, the optional final iteration, and one
+    iteration at an end of the loop. Only the first and last sample of a step
+    carry phase bits, so the iterations between them leave out the kernels
+    that wait for one.
     """
 
     batch_size = 8
@@ -463,8 +466,9 @@ class _Fixed:
     def __init__(self, executor: CudaGraphExecutor, loop: Any) -> None:
         self.executor = executor
         self.loop = loop
-        # (folds statistics, final, repetitions) -> (statistics launch, graph)
-        self.iterations: dict[tuple[bool, bool, int], tuple[Any, Any]] = {}
+        # (folds statistics, final, repetitions, sample phase)
+        # -> (statistics launch, graph)
+        self.iterations: dict[tuple[bool, bool, int, int], tuple[Any, Any]] = {}
         # A folded sample weighs the exact width, like a host sample; the
         # loop's own width has the model dtype.
         with _disable_current_modes(), torch.inference_mode(False):
@@ -488,29 +492,42 @@ class _Fixed:
                 self._width = width
             step.statistics.fold_weights(count, duration)
             step.statistics.prelaunch()
-        batches, remainder = divmod(
-            count - int(loop.final is not None), self.batch_size
-        )
+        regular = count - int(loop.final is not None)
+        first, last, phase = 0, 0, -1
+        if launch is not None and launch.gated:
+            first = min(regular, 1)
+            last = int(loop.final is None and regular > 1)
+            phase = 0
+        batches, remainder = divmod(regular - first - last, self.batch_size)
         # Each graph is captured (and warmed up) where it first runs: the
         # final tail reads what the iterations before it produced.
+        if first:
+            self._iteration(launch, final=False).replay()
         if batches:
-            batch = self._iteration(launch, final=False, repetitions=self.batch_size)
+            batch = self._iteration(
+                launch, final=False, repetitions=self.batch_size, phase=phase
+            )
             for _ in range(batches):
                 batch.replay()
         if remainder:
-            regular = self._iteration(launch, final=False)
+            single = self._iteration(launch, final=False, phase=phase)
             for _ in range(remainder):
-                regular.replay()
+                single.replay()
+        if last:
+            self._iteration(launch, final=False).replay()
         if loop.final is not None:
             self._iteration(launch, final=True).replay()
         if step.sampling and not fold:
             step.sample(first=count == 1, last=True, weight=duration)
         return count
 
-    def _iteration(self, launch: Any, *, final: bool, repetitions: int = 1) -> Any:
-        """Capture ordered iterations with their optional statistics samples."""
+    def _iteration(
+        self, launch: Any, *, final: bool, repetitions: int = 1, phase: int = -1
+    ) -> Any:
+        """Capture ordered iterations with their optional statistics samples;
+        a negative ``phase`` reads the samples' phases on the device."""
 
-        key = (launch is not None, final, repetitions)
+        key = (launch is not None, final, repetitions, phase)
         cached = self.iterations.get(key)
         if cached is not None:
             if cached[0] is launch:
@@ -531,7 +548,7 @@ class _Fixed:
                     program.launch()
                 if launch is not None:
                     executor.fixed_statistics_end(loop, launch, self.width)
-                    launch(-1)
+                    launch(phase)
                 elif loop.controlled:
                     executor.fixed_end(loop)
 

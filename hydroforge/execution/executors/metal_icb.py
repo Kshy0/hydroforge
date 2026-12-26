@@ -8,7 +8,10 @@
 
 Recorded ATen operators lower strictly to online Metal kernels (never to an
 eager fallback) and registered kernels record through their dispatchers, so
-one loop iteration replays as one command buffer.
+one loop iteration replays as one command buffer.  A nested predicate loop
+splits its parent's iteration, and its body is a command buffer of its own
+that the host replays in batches: Metal has no device-side loop, but each
+iteration sets the range of commands the next one executes.
 """
 
 from __future__ import annotations
@@ -19,6 +22,7 @@ from functools import partial
 from typing import Any
 
 import torch
+from torch.utils._python_dispatch import _disable_current_modes
 
 from hydroforge.core.errors import SubstepCompileError, cleanup_on_exit
 from hydroforge.execution.aten import (
@@ -27,7 +31,7 @@ from hydroforge.execution.aten import (
     normalize_float32_scalar,
 )
 from hydroforge.execution.executors.base import DirectRunner, LoopExecutor
-from hydroforge.execution.executors.eager import host_adaptive
+from hydroforge.execution.executors.eager import host_adaptive, host_predicate
 from hydroforge.execution.operators import (
     CollectiveOperator,
     CompiledKernelCall,
@@ -39,6 +43,7 @@ from hydroforge.kernels.backends.metal_control import (
     adaptive_control_commands,
     fixed_clock_command,
     fixed_control_command,
+    predicate_control_commands,
     statistics_control_command,
 )
 from hydroforge.kernels.metal import MetalCommand, MetalCommandNode
@@ -262,17 +267,15 @@ def lower_metal_aten(operator: Any) -> tuple[MetalCommand, ...]:
 
 
 def _lower_program(program: Any) -> tuple[Any, ...]:
+    """The program's commands in order; nested predicate loops stay in place."""
+
     commands: list[Any] = []
     for operator in program.operators:
-        if isinstance(operator, CompiledKernelCall):
+        if isinstance(operator, (CompiledKernelCall, PredicateLoopOperator)):
             commands.append(operator)
         elif isinstance(operator, CollectiveOperator):
             raise SubstepCompileError(
                 "Metal ICB substeps do not support distributed collectives"
-            )
-        elif isinstance(operator, PredicateLoopOperator):
-            raise SubstepCompileError(
-                "Metal ICB substeps do not support predicate loops"
             )
         else:
             commands.extend(lower_metal_aten(operator))
@@ -289,11 +292,13 @@ class LoweredPrograms:
     def __init__(self, *programs: Any) -> None:
         for program in programs:
             for operator in program.operators:
-                if isinstance(operator, (CollectiveOperator, PredicateLoopOperator)):
+                if isinstance(operator, CollectiveOperator):
                     raise SubstepCompileError(
-                        "Metal ICB substeps do not support collectives or predicate loops"
+                        "Metal ICB substeps do not support distributed collectives"
                     )
-                if not isinstance(operator, CompiledKernelCall):
+                if not isinstance(
+                    operator, (CompiledKernelCall, PredicateLoopOperator)
+                ):
                     _metal_lowerer(operator)
         token = _scatter_error.set([None])
         try:
@@ -367,8 +372,8 @@ class MetalIcbExecutor(LoopExecutor):
     def adaptive(self, loop: Any) -> _Adaptive:
         return _Adaptive(self, loop)
 
-    def predicate(self, loop: Any) -> Any:
-        raise SubstepCompileError("Metal ICB substeps do not support predicate loops")
+    def predicate(self, loop: Any) -> _Predicate:
+        return _Predicate(self, loop)
 
     def outer(self, program: Any) -> _Outer:
         return _Outer(self, program)
@@ -384,15 +389,29 @@ class MetalIcbExecutor(LoopExecutor):
 
 
 class _Fixed:
-    """Replay a fixed loop's iteration command buffer ``count`` times."""
+    """Replay a fixed loop's iteration command buffer ``count`` times.
+
+    Nested predicate loops split the iteration: the runs of commands before
+    and between them are command buffers of their own, and the buffer that
+    ends the iteration starts after the last of them.
+    """
 
     def __init__(self, executor: MetalIcbExecutor, loop: Any) -> None:
         self.executor = executor
         self.loop = loop
         self.lowered = LoweredPrograms(*loop.programs)
-        self.iterations = self._capture(
-            (self._control(),), scope="fixed Metal final capture"
-        )
+        self.buffers: list[Any] = []
+        try:
+            self.lead, self.body = self._split(self.lowered.commands[0])
+            self.iterations = self._capture(
+                (self._control(),), scope="fixed Metal final capture"
+            )
+        except BaseException:
+            release = partial(
+                executor.release_all, self.buffers, scope="fixed Metal lead buffers"
+            )
+            with cleanup_on_exit("fixed Metal capture", (release,)):
+                raise
         # (statistics launch, iteration pair folding it)
         self.folded: tuple[Any, tuple[Any, Any | None]] | None = None
         self.width = None
@@ -404,19 +423,38 @@ class _Fixed:
             count=loop.count, counter=loop.counter, continue_flag=loop.continue_flag
         )
 
+    def _split(
+        self, commands: tuple[Any, ...]
+    ) -> tuple[tuple[Callable[[], None], ...], tuple[Any, ...]]:
+        """The launches up to the last predicate loop and the commands after it."""
+
+        loop = self.loop
+        if loop.clocked:
+            clock = fixed_clock_command(
+                counter=loop.counter, count=loop.count, clock=loop.clock
+            )
+            commands = (clock, *commands)
+        lead: list[Callable[[], None]] = []
+        run: list[Any] = []
+        for command in commands:
+            if not isinstance(command, PredicateLoopOperator):
+                run.append(command)
+                continue
+            if run:
+                buffer = self.executor.capture_commands(tuple(run), cyclic=True)
+                self.buffers.append(buffer)
+                lead.append(buffer.replay)
+                run = []
+            # The kernels of the nested body are compiled with this batch.
+            command.loop.runner.capture()
+            lead.append(command.launch)
+        return tuple(lead), tuple(run)
+
     def _capture(self, tail: tuple[Any, ...], *, scope: str) -> tuple[Any, Any | None]:
         """Capture regular/final iterations; roll back a partial pair."""
 
         executor = self.executor
-        body = self.lowered.commands[0]
-        if self.loop.clocked:
-            loop = self.loop
-            body = (
-                fixed_clock_command(
-                    counter=loop.counter, count=loop.count, clock=loop.clock
-                ),
-                *body,
-            )
+        body = self.body
         regular = executor.capture_commands((*body, *tail), cyclic=True)
         if self.loop.final is None:
             return regular, None
@@ -492,7 +530,13 @@ class _Fixed:
             regular, final = self._folded(launch)
         else:
             regular, final = self.iterations
-        if final is None:
+        if self.lead:
+            for index in range(count):
+                for launch in self.lead:
+                    launch()
+                last = index == count - 1 and final is not None
+                (final if last else regular).replay()
+        elif final is None:
             regular.replay(count)
         else:
             if count > 1:
@@ -506,10 +550,12 @@ class _Fixed:
     def close(self) -> None:
         folded, self.folded = self.folded, None
         iterations, self.iterations = self.iterations, ()
+        buffers, self.buffers = self.buffers, []
+        self.lead = ()
         # Command buffers reference the lowering scratch: release them first.
         try:
             self.executor.release_all(
-                (*iterations, *(() if folded is None else folded[1])),
+                (*buffers, *iterations, *(() if folded is None else folded[1])),
                 scope="fixed Metal command buffers",
             )
         finally:
@@ -563,6 +609,86 @@ class _Adaptive:
         return host_adaptive(
             self.loop, step, self.iteration.replay, (), check_failed=check_failed
         )
+
+    def close(self) -> None:
+        iteration, self.iteration = self.iteration, None
+        try:
+            if iteration is not None:
+                self.executor.release(iteration)
+        finally:
+            self.lowered = None
+
+
+class _Predicate:
+    """Replay a predicate loop's iteration command buffer in batches.
+
+    The end command of an iteration sets the range of commands the next one
+    executes, so the iterations encoded past the loop's end are empty and the
+    host reads the flags once per batch.  An empty iteration costs a few
+    microseconds and a host read a few hundred, so batches run past the
+    count of the last run.
+    """
+
+    def __init__(self, executor: MetalIcbExecutor, loop: Any) -> None:
+        self.executor = executor
+        self.loop = loop
+        self.lowered: LoweredPrograms | None = None
+        self.iteration: Any = None
+        # (location, length, commands) of the next iteration.
+        with _disable_current_modes(), torch.inference_mode(False):
+            self.range = torch.zeros(3, dtype=torch.int32, device=executor.device)
+        self.batch = self._ahead(1)
+
+    def capture(self) -> None:
+        """Capture one iteration.  The loop binds while its parent records,
+        before the kernels of its body are compiled; the parent calls this."""
+
+        loop = self.loop
+        self.lowered = LoweredPrograms(loop.body)
+        begin, end = predicate_control_commands(
+            predicate=loop.predicate,
+            counter=loop.counter,
+            continue_flag=loop.continue_flag,
+            execution_range=self.range,
+            maximum_steps=loop.maximum_steps,
+        )
+        (body,) = self.lowered.commands
+        self.iteration = self.executor.capture_commands(
+            (begin, *body, end), cyclic=True
+        )
+        self.range[2] = self.iteration.command_count
+
+    def run(self) -> None:
+        self.lowered.reset()
+        if getattr(self.loop, "sync_channel", None) is not None:
+            # The groups decide together after every iteration.
+            host_predicate(self.loop, self.iteration.replay)
+        else:
+            self._run_batches()
+        self.lowered.check()
+
+    @staticmethod
+    def _ahead(count: int) -> int:
+        """The iterations to encode past ``count``."""
+
+        return count // 4 + 2
+
+    def _run_batches(self) -> None:
+        loop = self.loop
+        loop.reset()
+        self.iteration.replay()
+        count, batch, more = 1, self.batch, True
+        while more:
+            batch = min(batch, loop.maximum_steps - count)
+            if batch > 0:
+                self.iteration.replay_range(self.range, batch)
+            _predicate, count, more = loop.controls.tolist()
+            if count < 0:
+                raise RuntimeError(
+                    "Metal ran an iteration after the end of its predicate loop"
+                )
+            batch = self._ahead(count)
+        self.batch = count - 1 + batch
 
     def close(self) -> None:
         iteration, self.iteration = self.iteration, None

@@ -47,8 +47,8 @@ from hydroforge.io.netcdf.encoding import netcdf_dtype_encoding
 from hydroforge.io.netcdf.encoding import saved_dtype as saved_dtype_of
 from hydroforge.io.netcdf.options import prepare_netcdf_variable_options
 from hydroforge.statistics.ir import StatisticsDeclaration, StatisticsProgram
-from hydroforge.statistics.phases import RESERVED_CONTROLS
 from hydroforge.statistics.local_windows import local_window_plan
+from hydroforge.statistics.phases import RESERVED_CONTROLS
 from hydroforge.statistics.point_clock import PointClockTimeline
 from hydroforge.statistics.storage import StoragePlan, variable_slots
 from hydroforge.statistics.windows import (
@@ -483,6 +483,28 @@ class StatisticsDeclarationCompiler:
             self.selection.ensemble_size is not None
             and category in {"state", "init_state"}
         )
+        expected_rank = 1 + len(shape) + int(batched)
+        dynamic_ensemble_rank = (
+            self.selection.ensemble_size is not None
+            and category not in {"state", "init_state", "topology", "shared_state"}
+        )
+        if self.config.sink == "zarr":
+            for option in ("chunks", "shards"):
+                extents = getattr(self.config.zarr, option)
+                if extents is None:
+                    continue
+                if dynamic_ensemble_rank:
+                    raise ValueError(
+                        f"Zarr {option} for statistics output {output_name!r} cannot be fixed because its member batching depends on materialized parameter/expression storage"
+                    )
+                if len(extents) != expected_rank:
+                    raise ValueError(
+                        f"Zarr {option} for statistics output {output_name!r} have "
+                        f"rank {len(extents)}, expected {expected_rank}"
+                    )
+            return MappingProxyType({})
+        if self.config.sink == "adios2":
+            return MappingProxyType({})
         netcdf_options = self.config.netcdf
         chunks = netcdf_options.get("chunksizes")
         if (
@@ -493,9 +515,7 @@ class StatisticsDeclarationCompiler:
             raise ValueError(
                 f"NetCDF chunksizes for statistics output {output_name!r} cannot be fixed because its member batching depends on materialized parameter/expression storage"
             )
-        dimensions = tuple(
-            f"axis_{index}" for index in range(1 + len(shape) + int(batched))
-        )
+        dimensions = tuple(f"axis_{index}" for index in range(expected_rank))
         tensor_dtype = (
             torch.int64
             if stores_index
@@ -742,9 +762,21 @@ class StatisticsDeclarationCompiler:
 
     def validate_dependencies(self) -> None:
         self.virtual_graph: dict[str, tuple[str, ...]] = {}
+        inactive = {
+            name
+            for module, spec in self.selection.spec.modules.items()
+            for field in (*spec.fields, *spec.reference_indices)
+            for name in (field, f"{module}.{field}")
+        }
+        inactive.difference_update(self.known)
         for name, field in self.fields.items():
             tensor = field.tensor
             if tensor.category != "virtual" or not tensor.expression:
+                continue
+            # An output activates the fields it reads; a virtual field that no
+            # output reads may depend on one this specialization leaves out.
+            reads = source_dependencies(parse_value_source(tensor.expression, None))
+            if not inactive.isdisjoint(reads):
                 continue
             self.virtual_graph[name] = source_dependencies(
                 self.parse_source(tensor.expression)
@@ -836,7 +868,9 @@ class StatisticsDeclarationCompiler:
                 if source.reduction is Reduction.MEAN:
                     storage_names.add(StoragePlan.scatter_count(name))
         for name, operations in self.grouped_operations.items():
-            storage = variable_slots(name, operations, (), torch.float32)
+            # The runtime checks the carries of float32 variables: value types
+            # are not resolved yet.
+            storage = variable_slots(name, operations, (), torch.float64)
             storage_names.update(slot.name for slot in storage)
         reserved_collision = self.kernel_inputs.intersection(RESERVED_CONTROLS)
         if reserved_collision:

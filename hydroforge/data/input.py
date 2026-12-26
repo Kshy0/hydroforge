@@ -6,16 +6,15 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from threading import Lock
-from typing import Annotated, Any, Self, cast
+from typing import Annotated, Any, Literal, Self, cast
 
 import numpy as np
 import numpy.ma as ma
 import torch
-from netCDF4 import Dataset
 from pydantic import (
     BeforeValidator,
     Field,
@@ -26,15 +25,25 @@ from pydantic import (
     validate_call,
 )
 
-from hydroforge.core.arrays import immutable_array, immutable_metadata
+from hydroforge.core.arrays import (
+    has_duplicates,
+    immutable_array,
+    immutable_metadata,
+)
 from hydroforge.core.errors import cleanup_on_exit
 from hydroforge.core.validation import FrozenMapping, HydroForgeModel, frozen_dict
-from hydroforge.io.files import FileIdentity, SourceFiles
+from hydroforge.io.adios2.read import BP5Sources
+from hydroforge.io.files import (
+    Container,
+    FileIdentity,
+    SourceFiles,
+    Sources,
+    StoreIdentity,
+)
 from hydroforge.io.netcdf.encoding import (
     LOGICAL_DTYPE_ATTR,
     decode_netcdf_logical_array,
 )
-from hydroforge.io.netcdf.options import ensure_hdf5_plugins
 from hydroforge.io.netcdf.read import (
     decoded_dtype,
     decodes_strings,
@@ -43,6 +52,8 @@ from hydroforge.io.netcdf.read import (
     prefer_sparse_axis,
     read_variable,
 )
+from hydroforge.io.zarr.options import StoreURL, store_location
+from hydroforge.io.zarr.read import ZarrSources
 
 
 def _name_set(values: _InputNames, *, label: str) -> frozenset[str]:
@@ -153,7 +164,7 @@ def _freeze_netcdf_attribute(value: Any) -> Any:
 
 
 def _read_netcdf_input_var(
-    ds: Dataset,
+    ds: Container,
     var_name: str,
     indices: Any = None,
 ) -> np.ndarray:
@@ -167,7 +178,7 @@ def _read_netcdf_input_var(
 def _decode_netcdf_input_array(variable: Any, value: Any, *, name: str) -> np.ndarray:
     value = decode_netcdf_logical_array(variable, value, name=name)
     if ma.isMaskedArray(value) and np.any(ma.getmaskarray(value)):
-        raise ValueError(f"NetCDF input variable {name!r} contains missing values")
+        raise ValueError(f"input variable {name!r} contains missing values")
     array = np.asarray(value)
     if array.dtype == object:
         flat = array.reshape(-1)
@@ -178,7 +189,13 @@ def _decode_netcdf_input_array(variable: Any, value: Any, *, name: str) -> np.nd
     return array
 
 
-_INPUT_FILE_LABEL = "NetCDF input file"
+InputBackend = Literal["netcdf", "zarr", "adios2"]
+# The sources each backend reads through, and their label in errors.
+_INPUT_BACKENDS = {
+    "netcdf": (SourceFiles, "NetCDF input file"),
+    "zarr": (ZarrSources, "Zarr input store"),
+    "adios2": (BP5Sources, "BP5 input store"),
+}
 _FILES_LOCK = Lock()
 _InputName = Annotated[str, Field(min_length=1)]
 _InputExtent = Annotated[int, Field(ge=0)]
@@ -186,16 +203,20 @@ _InputPath = Annotated[Path, Field(strict=False)]
 _InputNames = list[_InputName] | set[_InputName] | frozenset[_InputName]
 
 
-class NetCDFInputSource(HydroForgeModel):
-    """One complete lazy-storage binding for an input variable."""
+class InputSource(HydroForgeModel):
+    """One complete lazy-storage binding for an input variable.
 
-    path: Path = Field(strict=False)
-    file_identity: InstanceOf[FileIdentity]
+    A remote Zarr store has no identity to check.
+    """
+
+    path: _InputPath | InstanceOf[StoreURL]
+    file_identity: InstanceOf[FileIdentity] | InstanceOf[StoreIdentity] | None
     dimensions: tuple[_InputName, ...]
     shape: tuple[_InputExtent, ...]
     dtype: str
     alignment_dim: _InputName | None = None
     alignment_indices: np.ndarray | None = None
+    backend: InputBackend = "netcdf"
 
     @model_validator(mode="after")
     def _validate_source(self) -> Self:
@@ -240,7 +261,7 @@ class NetCDFInputSource(HydroForgeModel):
             )
         if indices.size and np.any(indices >= self.shape[axis]):
             raise ValueError("NetCDF alignment indices exceed the aligned dimension")
-        if np.unique(indices).size != indices.size:
+        if has_duplicates(indices):
             raise ValueError(
                 "NetCDF alignment indices must be a permutation of the aligned dimension"
             )
@@ -251,6 +272,10 @@ class NetCDFInputSource(HydroForgeModel):
         )
         object.__setattr__(self, "alignment_indices", owned_indices)
         return self
+
+    @property
+    def location(self) -> Path | StoreURL:
+        return self.path if isinstance(self.path, StoreURL) else self.path.absolute()
 
     @property
     def numpy_dtype(self) -> np.dtype:
@@ -275,16 +300,23 @@ class NetCDFInputSource(HydroForgeModel):
         return tuple(selectors)
 
 
+# The name InputSource had while it described NetCDF sources only.
+NetCDFInputSource = InputSource
+
+
 def _source_identities(
-    sources: Mapping[str, NetCDFInputSource],
-) -> dict[Path, FileIdentity]:
-    identities: dict[Path, FileIdentity] = {}
+    sources: Mapping[str, InputSource],
+) -> dict[Path | StoreURL, FileIdentity | StoreIdentity | None]:
+    backends = sorted({source.backend for source in sources.values()})
+    if len(backends) > 1:
+        raise ValueError(f"input sources must share one storage format, got {backends}")
+    identities = {}
     for source in sources.values():
-        path = source.path.absolute()
+        path = source.location
         previous = identities.setdefault(path, source.file_identity)
         if previous != source.file_identity:
             raise ValueError(
-                f"NetCDF input sources for {str(path)!r} have conflicting file identities"
+                f"input sources for {str(path)!r} have conflicting file identities"
             )
     return identities
 
@@ -316,42 +348,43 @@ def _read_netcdf_selection(variable: Any, selector: tuple[Any, ...], name: str) 
 
 
 @dataclass(frozen=True, slots=True)
-class _InputProxyNetCDFPlan:
-    """Private canonical payload produced by NetCDF declaration validation."""
+class _InputProxyPlan:
+    """Private canonical payload produced by source declaration validation."""
 
     data: Mapping[str, Any]
     attrs: Mapping[str, Any]
     dims: Mapping[str, int]
     visible_vars: frozenset[str]
-    sources: Mapping[str, NetCDFInputSource]
+    sources: Mapping[str, InputSource]
 
 
-def _compile_input_proxy_netcdf_plan(
+def _compile_input_proxy_plan(
+    backend: InputBackend,
     *,
-    paths: tuple[Path, ...],
+    paths: tuple[Path | StoreURL, ...],
     lazy: bool,
     visible_vars: frozenset[str] | None,
     align_on: str | None,
     skip_fields: frozenset[str],
-) -> _InputProxyNetCDFPlan:
-    """Inspect NetCDF sources inside the Pydantic validation boundary."""
+) -> _InputProxyPlan:
+    """Inspect the sources inside the Pydantic validation boundary."""
 
     data: dict[str, Any] = {}
     attrs: dict[str, Any] = {}
     dims: dict[str, int] = {}
     found_vars: set[str] = set()
-    sources: dict[str, NetCDFInputSource] = {}
-    attribute_sources: dict[str, Path] = {}
+    sources: dict[str, InputSource] = {}
+    attribute_sources: dict[str, Path | StoreURL] = {}
     available_vars: set[str] = set()
     reference_keys: np.ndarray | None = None
     alignment_dims: set[str] = set()
-    keyless_variables: list[tuple[Path, str, tuple[str, ...]]] = []
+    keyless_variables: list[tuple[Path | StoreURL, str, tuple[str, ...]]] = []
 
-    ensure_hdf5_plugins()
+    source_type, label = _INPUT_BACKENDS[backend]
+    inspection = source_type.inspect(label=label)
     for path in paths:
         try:
-            file_identity = FileIdentity.capture(path)
-            with Dataset(path, "r") as ds:
+            with inspection.open_container(path) as ds:
                 alignment_idx: np.ndarray | None = None
                 alignment_dim: str | None = None
                 if align_on is not None and align_on in ds.variables:
@@ -386,7 +419,7 @@ def _compile_input_proxy_netcdf_plan(
                             f"align_on variable {align_on!r} in "
                             f"{str(path)!r} contains non-finite keys"
                         )
-                    if np.unique(current_keys).size != current_keys.size:
+                    if has_duplicates(current_keys):
                         raise ValueError(
                             f"align_on variable {align_on!r} in "
                             f"{str(path)!r} contains duplicate keys"
@@ -515,9 +548,9 @@ def _compile_input_proxy_netcdf_plan(
                         LOGICAL_DTYPE_ATTR,
                         None,
                     )
-                    source = NetCDFInputSource(
+                    source = InputSource(
                         path=path,
-                        file_identity=file_identity,
+                        file_identity=inspection.identities[path],
                         dimensions=dimensions,
                         shape=shape,
                         dtype=(
@@ -527,9 +560,9 @@ def _compile_input_proxy_netcdf_plan(
                         ),
                         alignment_dim=(alignment_dim if aligned_variable else None),
                         alignment_indices=(alignment_idx if aligned_variable else None),
+                        backend=backend,
                     )
                     sources[var_name] = source
-            file_identity.verify(path, label=_INPUT_FILE_LABEL)
         except (OSError, RuntimeError) as error:
             error.add_note(f"while inspecting InputProxy data from {str(path)}")
             raise
@@ -561,20 +594,27 @@ def _compile_input_proxy_netcdf_plan(
         )
 
     if not lazy:
-        files = SourceFiles(_source_identities(sources), label=_INPUT_FILE_LABEL)
+        files = source_type(_source_identities(sources), label=label)
         with cleanup_on_exit("eager input reads", (files.close,)):
             for name, source in sources.items():
-                with files.open_netcdf(source.path) as ds:
+                with files.open_container(source.location) as ds:
                     value = _read_netcdf_input_var(ds, name)
                     data[name] = _resident(source.align_loaded(value))
 
-    return _InputProxyNetCDFPlan(
+    return _InputProxyPlan(
         data=frozen_dict(data),
         attrs=frozen_dict(attrs),
         dims=frozen_dict(dims),
         visible_vars=frozenset(found_vars),
         sources=frozen_dict(sources),
     )
+
+
+_SAME_WIDTH = {
+    torch.uint16: torch.int16,
+    torch.uint32: torch.int32,
+    torch.uint64: torch.int64,
+}
 
 
 def select_values(value: Any, selector: tuple[Any, ...]) -> Any:
@@ -617,17 +657,20 @@ def select_values(value: Any, selector: tuple[Any, ...]) -> Any:
                 dtype=torch.int64,
                 device=selected.device,
             )
-            selected = torch.index_select(selected, axis_out, indices)
+            # Older torch releases select no unsigned type wider than a byte.
+            dtype = selected.dtype
+            selected = selected.view(_SAME_WIDTH.get(dtype, dtype))
+            selected = torch.index_select(selected, axis_out, indices).view(dtype)
         else:
             selected = selected.take(index, axis=axis_out)
     return selected
 
 
 class InputProxy(HydroForgeModel):
-    """Construction input of a model: resident values and lazy NetCDF sources.
+    """Construction input of a model: resident values and lazy file sources.
 
-    Public construction copies every caller value once; ``from_nc`` and the
-    functional updates own their values without a second copy, and derived
+    Public construction copies every caller value once; ``from_nc``,
+    ``from_zarr``, ``from_bp5`` and the functional updates own their values without a second copy, and derived
     proxies share every unchanged value and the lazy read handles.  Resident
     NumPy values are read-only, and every public read returns an independent
     snapshot.  Lazy variables are read from their file on each use;
@@ -643,9 +686,9 @@ class InputProxy(HydroForgeModel):
     lazy: bool = True
     visible_vars: frozenset[_InputName]
     injected_vars: frozenset[_InputName] = Field(default_factory=frozenset)
-    sources: FrozenMapping[_InputName, NetCDFInputSource] = Field(default_factory=dict)
+    sources: FrozenMapping[_InputName, InputSource] = Field(default_factory=dict)
 
-    _files: SourceFiles | None = PrivateAttr(default=None)
+    _files: Sources | None = PrivateAttr(default=None)
 
     @field_serializer("data")
     def _serialize_data(
@@ -716,7 +759,7 @@ class InputProxy(HydroForgeModel):
         lazy: bool,
         visible_vars: frozenset[str],
         injected_vars: frozenset[str],
-        sources: Mapping[str, NetCDFInputSource],
+        sources: Mapping[str, InputSource],
     ) -> Self:
         """Assemble values this proxy already owns, without copies or revalidation."""
 
@@ -834,14 +877,85 @@ class InputProxy(HydroForgeModel):
                       uniqueness check on ``inflow_catchment_id`` when the field is
                       allowed to repeat in HydroNet).
         """
+        return cls._from_sources(
+            "netcdf",
+            (file_path,) if isinstance(file_path, Path) else file_path,
+            caller="from_nc",
+            lazy=lazy,
+            visible_vars=visible_vars,
+            align_on=align_on,
+            skip_fields=skip_fields,
+        )
+
+    @classmethod
+    @validate_call(config=HydroForgeModel.model_config)
+    def from_zarr(
+        cls,
+        store_path: _InputPath | str | list[_InputPath | str],
+        lazy: bool = False,
+        visible_vars: _InputNames | None = None,
+        align_on: _InputName | None = None,
+        skip_fields: _InputNames | None = None,
+        storage_options: Mapping[str, Any] | None = None,
+    ) -> Self:
+        """:meth:`from_nc` over the root arrays of Zarr v3 (or v2) stores.
+
+        ``store_path`` may name local directories or object-store URLs, which
+        open with ``storage_options``.
+        """
+        paths = store_path if isinstance(store_path, list) else (store_path,)
+        return cls._from_sources(
+            "zarr",
+            tuple(store_location(path, storage_options) for path in paths),
+            caller="from_zarr",
+            lazy=lazy,
+            visible_vars=visible_vars,
+            align_on=align_on,
+            skip_fields=skip_fields,
+        )
+
+    @classmethod
+    @validate_call(config=HydroForgeModel.model_config)
+    def from_bp5(
+        cls,
+        file_path: _InputPath | list[_InputPath],
+        lazy: bool = False,
+        visible_vars: _InputNames | None = None,
+        align_on: _InputName | None = None,
+        skip_fields: _InputNames | None = None,
+    ) -> Self:
+        """:meth:`from_nc` over ADIOS2 BP5 stores, e.g. BP5 checkpoints."""
+        return cls._from_sources(
+            "adios2",
+            (file_path,) if isinstance(file_path, Path) else file_path,
+            caller="from_bp5",
+            lazy=lazy,
+            visible_vars=visible_vars,
+            align_on=align_on,
+            skip_fields=skip_fields,
+        )
+
+    @classmethod
+    def _from_sources(
+        cls,
+        backend: InputBackend,
+        paths: Sequence[Path | StoreURL],
+        *,
+        caller: str,
+        lazy: bool,
+        visible_vars: _InputNames | None,
+        align_on: str | None,
+        skip_fields: _InputNames | None,
+    ) -> Self:
+        """Compile the declaration of ``caller`` over the sources at ``paths``."""
+
         paths = tuple(
-            path.absolute()
-            for path in ((file_path,) if isinstance(file_path, Path) else file_path)
+            path if isinstance(path, StoreURL) else path.absolute() for path in paths
         )
         if not paths:
-            raise ValueError("InputProxy.from_nc requires at least one file")
+            raise ValueError(f"InputProxy.{caller} requires at least one file")
         if len({str(path) for path in paths}) != len(paths):
-            raise ValueError("InputProxy.from_nc received duplicate file paths")
+            raise ValueError(f"InputProxy.{caller} received duplicate file paths")
         visible = (
             None
             if visible_vars is None
@@ -861,7 +975,8 @@ class InputProxy(HydroForgeModel):
                 )
         if align_on is not None and align_on in skipped:
             raise ValueError(f"align_on={align_on!r} may not be listed in skip_fields")
-        plan = _compile_input_proxy_netcdf_plan(
+        plan = _compile_input_proxy_plan(
+            backend,
             paths=paths,
             lazy=lazy,
             visible_vars=visible,
@@ -905,7 +1020,7 @@ class InputProxy(HydroForgeModel):
 
         source = self.sources[key]
         try:
-            with self._source_files().open_netcdf(source.path) as ds:
+            with self._source_files().open_container(source.location) as ds:
                 return _read_netcdf_selection(
                     ds.variables[key], source.selectors(selector), key
                 )
@@ -976,14 +1091,16 @@ class InputProxy(HydroForgeModel):
     def __contains__(self, key: str) -> bool:
         return key in self.visible_vars
 
-    def _source_files(self) -> SourceFiles:
+    def _source_files(self) -> Sources:
         """The identities of every lazy source file with process-local handles."""
 
         if self._files is None:
             with _FILES_LOCK:
                 if self._files is None:
-                    self._files = SourceFiles(
-                        _source_identities(self.sources), label=_INPUT_FILE_LABEL
+                    source = next(iter(self.sources.values()))
+                    source_type, label = _INPUT_BACKENDS[source.backend]
+                    self._files = source_type(
+                        _source_identities(self.sources), label=label
                     )
         return self._files
 

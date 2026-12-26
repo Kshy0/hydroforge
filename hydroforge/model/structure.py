@@ -36,6 +36,7 @@ from typing import TYPE_CHECKING, Any
 import torch
 
 from hydroforge.compiler.partition import bare
+from hydroforge.contracts.views import OutputUnion, OutputView
 
 if TYPE_CHECKING:
     from hydroforge.model.model import AbstractModel
@@ -67,6 +68,23 @@ def _selector(selector: Any) -> str:
     stop = "end" if selector.stop is None else selector.stop
     step = "" if selector.step == 1 else f", {selector.step}"
     return f"range({selector.start}, {stop}{step})"
+
+
+def _view(view: OutputView | OutputUnion) -> dict[str, Any]:
+    """An output view: selectors by axis, paired points, or a union's parts."""
+
+    if isinstance(view, OutputUnion):
+        return {
+            view.point_dimension: "cells of any part",
+            **{f"part {index}": _view(part) for index, part in enumerate(view.parts)},
+        }
+    if view.points:
+        return {
+            view.point_dimension: {
+                axis: str(list(indices)) for axis, indices in view.points.items()
+            }
+        }
+    return {axis: _selector(selector) for axis, selector in view.axes.items()}
 
 
 def _peek(owner: Any, name: str) -> Any:
@@ -814,10 +832,7 @@ def model_structure(model: AbstractModel) -> dict[str, Any]:
         "directory": None if output.directory is None else str(output.directory),
         "sink": config.sink,
         "windows": None if output.windows is None else _text(output.windows),
-        "views": {
-            name: {axis: _selector(selector) for axis, selector in view.axes.items()}
-            for name, view in config.views.items()
-        },
+        "views": {name: _view(view) for name, view in config.views.items()},
         "variables": [
             {
                 "operation": operation,

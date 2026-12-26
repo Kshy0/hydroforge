@@ -21,3 +21,19 @@ def devices_match(actual: torch.device, expected: torch.device) -> bool:
         # ``mps``.  MPS exposes no selectable multi-device index today.
         return actual.index in {None, 0} and expected.index in {None, 0}
     return expected.index is None or actual.index == expected.index
+
+
+def memory_start(tensor: torch.Tensor) -> tuple[int, int]:
+    """Where the bytes of ``tensor`` start on its device, as (memory, byte).
+
+    Two tensors of one device can share bytes only within one memory. On CPU
+    and CUDA that is the whole address space: independent ``from_numpy`` calls
+    may wrap the same bytes in distinct storages. An MPS ``data_ptr`` is its
+    Metal buffer's handle, not an address (handles of separate buffers lie a
+    few hundred bytes apart), so there every storage is a memory of its own.
+    """
+
+    if tensor.device.type == "mps":
+        offset = tensor.storage_offset() * tensor.element_size()
+        return tensor.untyped_storage()._cdata, offset
+    return 0, tensor.data_ptr()

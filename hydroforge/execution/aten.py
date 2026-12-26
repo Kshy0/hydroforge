@@ -15,6 +15,7 @@ from typing import Any
 
 import torch
 
+from hydroforge.core.devices import memory_start
 from hydroforge.core.errors import SubstepCompileError
 
 FORBIDDEN_SUBSTEP_CONVERSIONS = frozenset(
@@ -360,6 +361,38 @@ def _validate_binary(
             _error("Compiled ATen div does not support rounding_mode")
 
 
+def _span(tensor: torch.Tensor) -> tuple[int, int, int]:
+    memory, start = memory_start(tensor)
+    return memory, start, start + tensor.numel() * tensor.element_size()
+
+
+def _reject_overlap(
+    semantics: str,
+    schema_name: str,
+    args: tuple[Any, ...],
+    kwargs: dict[str, Any],
+    result: Any,
+) -> None:
+    """Refuse what PyTorch refuses: an output sharing elements with an operand.
+
+    Its lanes would write what others read. An elementwise operator may write
+    an operand as a whole, lane by lane. Every tensor here is contiguous.
+    """
+
+    output = args[0] if schema_name.endswith("_") else kwargs.get("out", result)
+    if not isinstance(output, torch.Tensor) or not output.numel():
+        return
+    written = _span(output)
+    for position, operand in enumerate(args):
+        if not isinstance(operand, torch.Tensor) or not operand.numel():
+            continue
+        memory, start, stop = span = _span(operand)
+        if span == written and (position == 0 or semantics != "scatter"):
+            continue
+        if memory == written[0] and start < written[2] and written[1] < stop:
+            _error(f"Compiled ATen {schema_name} output must not overlap its operands")
+
+
 def validate_compiled_aten(
     function: Any,
     args: tuple[Any, ...],
@@ -406,3 +439,4 @@ def validate_compiled_aten(
         _validate_binary(name, schema_name, args, kwargs, result)
     else:
         raise RuntimeError(f"unhandled compiled ATen semantics {contract.semantics!r}")
+    _reject_overlap(contract.semantics, schema_name, args, kwargs, result)

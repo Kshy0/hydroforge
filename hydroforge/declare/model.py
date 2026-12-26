@@ -12,7 +12,7 @@ from collections.abc import Mapping
 from datetime import datetime
 from pathlib import Path
 from types import MappingProxyType
-from typing import Any, ClassVar, Literal, Self
+from typing import Annotated, Any, ClassVar, Literal, Self
 
 import cftime
 import torch
@@ -64,10 +64,12 @@ from hydroforge.declare.module import (
     check_module_conflicts,
 )
 from hydroforge.declare.spec import ModelSpec, ModuleSpec, StepFieldPlan
+from hydroforge.io.adios2.options import Adios2Options
 from hydroforge.io.netcdf.options import (
     default_netcdf_options,
     normalize_netcdf_variable_options,
 )
+from hydroforge.io.zarr.options import ZarrOptions
 from hydroforge.parallel.mesh import EnsembleParallel
 
 _BACKEND_REQUIREMENTS = TypeAdapter(
@@ -372,40 +374,72 @@ class OutputConfig(HydroForgeModel):
         default=False,
         description="Save effective generated statistics source under dir/experiment/generated_kernels",
     )
-    workers: int = Field(
-        default=2,
+    workers: int | None = Field(
+        default=None,
         ge=0,
         strict=True,
-        description="Number of workers for writing output files",
+        description=(
+            "Number of workers for writing output files.  None resolves to 2, "
+            "or to 0 for sink='adios2' and 1 for netcdf_layout='rank_bundle', "
+            "which write through one engine or file per rank and accept at "
+            "most one worker"
+        ),
     )
     split_by_year: bool = Field(
         default=False,
         strict=True,
         description="Whether to split output files by year",
     )
-    staging_dir: Path | None = Field(
+    staging_dir: Literal["auto"] | Annotated[Path, Field(strict=False)] | None = Field(
         default=None,
-        strict=False,
         description=(
             "Node-local directory (e.g. /tmp) where each process appends its "
             "NetCDF output files without a sync per batch, publishing each "
-            "into dir atomically at a year rollover and at close. A new file "
-            "still replaces an earlier run's file in dir, empty, when it is "
-            "created. Checkpoints do not publish: until the next publish a "
-            "file's rows exist only here, so a lost node or a crash loses "
-            "them, and dir does not show a running year. It must hold a year "
-            "of the process's output, or with split_by_year=False (nothing "
-            "publishes before close) the whole run's; a full disk fails the "
-            "run. None writes "
-            "into dir directly; it has no effect when no NetCDF file is "
-            "written."
+            "into dir atomically at a year rollover and at close. 'auto' "
+            "resolves automatically to the node's local tempdir when dir lies "
+            "on a shared network filesystem (Lustre, NFS, GPFS, ...) and None "
+            "on local disks. A new file still replaces an earlier run's file "
+            "in dir, empty, when it is created. Checkpoints do not publish: "
+            "until the next publish a file's rows exist only here, so a lost "
+            "node or a crash loses them, and dir does not show a running year. "
+            "It must hold a year of the process's output, or with "
+            "split_by_year=False (nothing publishes before close) the whole "
+            "run's; a full disk fails the run. None writes into dir directly; "
+            "it has no effect with sink='memory', and the Zarr and ADIOS2 "
+            "sinks reject it."
         ),
     )
-    sink: Literal["netcdf", "memory"] = Field(
+    sink: Literal["netcdf", "zarr", "adios2", "memory"] = Field(
         default="netcdf",
         description=(
-            "Statistics destination: NetCDF files beneath dir, or results "
-            "retained in memory for model.results"
+            "Statistics destination: NetCDF4 files ('netcdf'), Zarr v3 sharded "
+            "stores ('zarr'), ADIOS2 BP5 rank stores ('adios2'), or results "
+            "retained in memory for model.results ('memory')."
+        ),
+    )
+    netcdf_layout: Literal["per_variable", "rank_bundle"] = Field(
+        default="per_variable",
+        description=(
+            "NetCDF4 file layout: 'per_variable' writes one file per variable "
+            "per rank; 'rank_bundle' packs all variables of one rank into a "
+            "single grouped output_rank{r}[_{year}].nc file to cut Lustre "
+            "metadata and fsync overhead."
+        ),
+    )
+    zarr: ZarrOptions = Field(
+        default_factory=ZarrOptions,
+        description="Validated Zarr v3 storage options (requires sink='zarr' or checkpoint_format='zarr').",
+    )
+    adios2: Adios2Options = Field(
+        default_factory=Adios2Options,
+        description="Validated ADIOS2 BP5 storage options (requires sink='adios2' or checkpoint_format='adios2').",
+    )
+    checkpoint_format: Literal["netcdf", "zarr", "adios2"] | None = Field(
+        default=None,
+        description=(
+            "Format for model.save_state() checkpoints. None follows sink when "
+            "sink is a file backend ('netcdf', 'zarr', 'adios2'), or defaults "
+            "to 'netcdf' when sink='memory'."
         ),
     )
     result_device: torch.device = Field(
@@ -440,6 +474,8 @@ class OutputConfig(HydroForgeModel):
 
         if isinstance(value, str) and not value:
             raise ValueError(f"{info.field_name} must not be an empty string")
+        if info.field_name == "staging_dir" and value == "auto":
+            return "auto"
         return value
 
     @field_validator("experiment", mode="before")
@@ -540,6 +576,28 @@ class OutputConfig(HydroForgeModel):
             raise ValueError("variables requires at least one dynamic output")
         return normalized
 
+    @property
+    def effective_workers(self) -> int:
+        """Resolved number of output workers (see ``workers``)."""
+
+        if self.workers is not None:
+            return self.workers
+        if self.sink == "adios2":
+            return 0
+        if self.netcdf_layout == "rank_bundle":
+            return 1
+        return 2
+
+    @property
+    def effective_checkpoint_format(self) -> Literal["netcdf", "zarr", "adios2"]:
+        """Resolved checkpoint container format."""
+
+        if self.checkpoint_format is not None:
+            return self.checkpoint_format
+        if self.sink in {"netcdf", "zarr", "adios2"}:
+            return self.sink
+        return "netcdf"
+
     @model_validator(mode="after")
     def _validate_destination(self) -> Self:
         unknown = sorted(
@@ -560,9 +618,55 @@ class OutputConfig(HydroForgeModel):
             raise ValueError(
                 'result_device applies only to OutputConfig(sink="memory")'
             )
+        if self.sink != "netcdf" and self.netcdf_layout != "per_variable":
+            raise ValueError(
+                'netcdf_layout applies only to OutputConfig(sink="netcdf")'
+            )
+        if self.sink in {"zarr", "adios2"} and self.staging_dir is not None:
+            raise ValueError('staging_dir applies only to OutputConfig(sink="netcdf")')
+        if (
+            self.sink != "zarr"
+            and self.effective_checkpoint_format != "zarr"
+            and self.zarr != ZarrOptions()
+        ):
+            raise ValueError(
+                'zarr options require OutputConfig(sink="zarr") or '
+                'checkpoint_format="zarr"'
+            )
+        if (
+            self.sink != "adios2"
+            and self.effective_checkpoint_format != "adios2"
+            and self.adios2 != Adios2Options()
+        ):
+            raise ValueError(
+                'adios2 options require OutputConfig(sink="adios2") or '
+                'checkpoint_format="adios2"'
+            )
+        if self.effective_workers > 1 and (
+            self.sink == "adios2" or self.netcdf_layout == "rank_bundle"
+        ):
+            raise ValueError(
+                'OutputConfig(sink="adios2") and netcdf_layout="rank_bundle" '
+                f"write one store per rank with workers=0 or 1; got {self.workers}"
+            )
         if self.sink == "netcdf" and self.variables and self.dir is None:
             raise ValueError(
                 "NetCDF statistics output requires OutputConfig(dir=...); "
+                'use sink="memory" to retain results without files'
+            )
+        if (
+            self.sink == "zarr"
+            and self.variables
+            and self.dir is None
+            and self.zarr.store_url is None
+        ):
+            raise ValueError(
+                "Zarr statistics output requires OutputConfig(dir=...) or "
+                "zarr=ZarrOptions(store_url=...)"
+            )
+        if self.sink == "adios2" and self.variables and self.dir is None:
+            raise ValueError(
+                "ADIOS2 statistics output requires OutputConfig(dir=...); "
                 'use sink="memory" to retain results without files'
             )
         return self
@@ -731,7 +835,7 @@ class ModelDeclaration(HydroForgeModel):
         ge=0,
         description=(
             "Fraction by which a rank's partition-key rows may exceed the mean "
-            "before partition groups are cut along their references (only when "
+            "of all ranks before partition groups are cut along their references (only when "
             "the model exchanges the halo); None keeps every group whole"
         ),
     )

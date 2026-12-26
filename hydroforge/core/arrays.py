@@ -119,10 +119,29 @@ def canonical_ids(values: np.ndarray, *, label: str) -> np.ndarray:
     return np.array(array, dtype=np.int64, order="C", copy=True)
 
 
+def has_duplicates(values: np.ndarray) -> bool:
+    """Whether any value occurs twice, by sorting.
+
+    Since NumPy 2.3 ``np.unique`` hashes integers, which takes tens of times
+    longer than a sort on millions of distinct IDs.
+    """
+
+    ordered = np.sort(values, axis=None)
+    return bool(np.any(ordered[1:] == ordered[:-1]))
+
+
+def sorted_unique(values: np.ndarray) -> np.ndarray:
+    """``np.unique(values)`` of integers, by sorting (:func:`has_duplicates`)."""
+
+    ordered = np.sort(values, axis=None)
+    first = np.ones(ordered.size, dtype=bool)
+    np.not_equal(ordered[1:], ordered[:-1], out=first[1:])
+    return ordered[first]
+
+
 def _unique_ids(value: Any) -> np.ndarray:
     ids = canonical_ids(value, label="ids")
-    ordered = np.sort(ids)
-    if np.any(ordered[1:] == ordered[:-1]):
+    if has_duplicates(ids):
         raise ValueError("ids must be unique")
     return ids
 

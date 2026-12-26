@@ -20,9 +20,14 @@ from pydantic import Field, InstanceOf, validate_call
 from hydroforge.core.arrays import IdSelection
 from hydroforge.core.validation import FrozenMapping, HydroForgeModel, frozen_dict
 from hydroforge.data.datasets.base import CompositeDataset, ForcingDataset
-from hydroforge.data.datasets.exported import ExportedDataset
+from hydroforge.data.datasets.exported import (
+    ExportedDataset,
+    single_store_storage,
+)
 from hydroforge.data.datasets.netcdf import NetCDFDataset
 from hydroforge.data.datasets.space import PointSpace
+from hydroforge.data.datasets.zarr import ZarrDataset
+from hydroforge.io.zarr.options import store_location
 
 _Name = Annotated[str, Field(min_length=1)]
 
@@ -113,7 +118,7 @@ class MultiVariableDataset(CompositeDataset):
 @validate_call(config=HydroForgeModel.model_config)
 def open_multivariable(
     dataset_type: type[NetCDFDataset] | type[ExportedDataset],
-    base_dir: Annotated[Path, Field(strict=False)],
+    base_dir: str | Annotated[Path, Field(strict=False)],
     var_specs: Annotated[Mapping[_Name, Mapping[_Name, Any]], Field(min_length=1)],
     *,
     time_interval: timedelta = timedelta(days=1),
@@ -124,7 +129,10 @@ def open_multivariable(
     Variable ``name`` reads ``var_name=name`` with ``prefix=f"{name}_"`` unless
     its spec says otherwise; ``shared`` keywords apply to every variable and
     each spec overrides them.  Without a declared ``chunk_len``, later
-    variables use the first variable's planned chunk length.
+    variables use the first variable's planned chunk length.  No prefix is
+    set where one store holds every variable (a ``base_dir`` that is itself a
+    store), nor for exports without a declared ``suffix``, which carry the
+    rank-0 names :class:`ExportedDataset` completes itself.
     """
 
     for name, spec in var_specs.items():
@@ -132,20 +140,26 @@ def open_multivariable(
             raise ValueError(
                 f"var_specs[{name!r}] must not override factory-owned var_name"
             )
+    one_store = single_store_storage(store_location(base_dir)) is not None
     datasets = {}
     for name, spec in var_specs.items():
-        dataset = dataset_type(
-            **(
-                {
-                    "base_dir": base_dir,
-                    "prefix": f"{name}_",
-                    "time_interval": time_interval,
-                }
-                | shared
-                | dict(spec)
-                | {"var_name": name}
-            )
-        )
+        declared = shared | dict(spec)
+        defaults = {
+            "base_dir": base_dir,
+            "prefix": f"{name}_",
+            "time_interval": time_interval,
+        }
+        if dataset_type is ZarrDataset and (
+            "store_path" in declared or (one_store and "base_dir" not in declared)
+        ):
+            defaults = {"store_path": base_dir, "time_interval": time_interval}
+        elif dataset_type is ExportedDataset and (
+            one_store
+            or declared.get("format") in {"zarr", "adios2"}
+            or declared.get("suffix") is None
+        ):
+            del defaults["prefix"]
+        dataset = dataset_type(**(defaults | declared | {"var_name": name}))
         datasets[name] = dataset
         if shared.get("chunk_len") is None:
             # Later variables share the first variable's automatic plan.

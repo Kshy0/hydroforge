@@ -481,9 +481,11 @@ def _field_demand(
                     tensor.depends_on or tensor.required_by or tensor.output_only
                 ):
                     observed.setdefault(field[0], set()).add(field[1])
-                    if tensor_is_active(
+                    if tensor.output != "disabled" and tensor_is_active(
                         tensor, opened, output_required=False, conditions=conditions
                     ):
+                        # The declared field takes the alias's place.
+                        visit(field)
                         continue
             source = parse_value_source(item.expression, known)
             for dependency in source_dependencies(source):

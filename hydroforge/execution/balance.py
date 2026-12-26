@@ -23,6 +23,8 @@ Ranks on several nodes are filled node first: the groups (cut only if they
 do not balance over the nodes, each weighted by its ranks) are placed on
 nodes, then each node's rows on its ranks, so a group cut to balance the
 ranks of a node exchanges its halo within that node, over its fastest links.
+The tolerance bounds the load of a rank against the mean of all ranks, so the
+ranks of a node share what the load of their node leaves of it.
 """
 
 from __future__ import annotations
@@ -272,7 +274,9 @@ def _split(
     world = weights.size
     # Each bin's share of the rows follows its weight.
     mean = n * weights / weights.sum()
-    capacity = mean * (1.0 + tolerance)
+    # A load is whole rows: a bin that could not hold the mean rounded up
+    # would leave rows over that fit nowhere.
+    capacity = np.maximum(mean * (1.0 + tolerance), np.ceil(mean))
     window = np.maximum(1.0, 0.5 * tolerance * mean)
     # Rows of each group in Euler order, and its edges.
     first = np.zeros(groups + 1, np.int64)
@@ -473,9 +477,10 @@ def balance(
     ``(row, target)`` pairs of the references within the key coordinate
     (``downstream``), along which groups are cut; ``edges`` the row pairs of
     every crossing reference, which a cut separates at a cost.
-    ``tolerance`` is the allowed fraction above the mean load; ``None``
-    never cuts a group. ``nodes`` holds the node of every rank: groups are
-    then placed on nodes first, and cut within a node where they can.
+    ``tolerance`` is the fraction above the mean load of all ranks that a
+    rank may hold; ``None`` never cuts a group. ``nodes`` holds the node of
+    every rank: groups are then placed on nodes first, and cut within a node
+    where they can.
     """
 
     dense, sizes = _groups(groups)
@@ -483,7 +488,7 @@ def balance(
     keep = a != b
     a, b = a[keep], b[keep]
     ones = np.ones(world, np.float64)
-    if nodes is None or len(set(nodes)) == 1:
+    if nodes is None or len(set(nodes)) in (1, world):
         piece, ranks, split = _place(ones, dense, sizes, tree, a, b, tolerance)
         ids = groups if not split else piece
         return _pieces(world, ids, piece, ranks, a, b, split=split)
@@ -494,6 +499,7 @@ def balance(
     members = [[r for r in range(world) if nodes[r] == label] for label in labels]
     weights = np.array([len(m) for m in members], np.float64)
     piece, node_of, split = _place(weights, dense, sizes, tree, a, b, tolerance)
+    rank_limit = (1.0 + tolerance) * dense.size / world
     final = np.empty(dense.size, np.int64)
     ranks: list[int] = []
     for node, ranks_of_node in enumerate(members):
@@ -510,7 +516,7 @@ def balance(
             local_tree,
             local_a,
             local_b,
-            tolerance,
+            max(rank_limit * len(ranks_of_node) / rows.size - 1.0, 0.0),
         )
         split = split or cut
         final[rows] = len(ranks) + local_piece

@@ -12,8 +12,8 @@ low-resolution catchment list and the high-resolution (MERIT Hydro) pixels that
 each catchment is composed of, returning plain numpy arrays:
 
 * :func:`_read_cama_catchments` -> linear catchment ids on the ``(nx, ny)`` grid.
-* :func:`_cama_hires_source_cells` -> per-pixel ``(target row, area, source
-  cell)`` used to area-weight a runoff grid onto catchments.
+* :func:`_cama_hires_source_cells` -> per-tile ``(target row, area, source
+  cell)`` pixels used to area-weight a runoff grid onto catchments.
 * :func:`_cama_cell_targets` -> the low-resolution cell bounds and areas of
   catchments, for maps used without a high-resolution grid.
 
@@ -24,6 +24,7 @@ validated values.
 
 from __future__ import annotations
 
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Annotated, NamedTuple
 
@@ -101,6 +102,19 @@ def _require_active_catchments(
         )
 
 
+def _exact_spacing(spacing: float) -> float:
+    """``1/n`` degree for a spacing written as that to eight decimals.
+
+    CaMa writes 15 arc-seconds as 0.00416667; over a global axis the rounding
+    of the finer grids adds up to whole cells.
+    """
+
+    if not np.isfinite(spacing) or spacing <= 0.0:
+        raise ValueError("CaMa grid spacing must be finite and positive")
+    exact = 1.0 / max(round(1.0 / spacing), 1)
+    return exact if abs(exact - spacing) <= 5.001e-9 else spacing
+
+
 def _grid_offset(delta: float, spacing: float, *, label: str) -> int:
     if not np.isfinite(delta):
         raise ValueError(f"{label} must be finite")
@@ -110,11 +124,9 @@ def _grid_offset(delta: float, spacing: float, *, label: str) -> int:
     if not np.isfinite(quotient) or abs(quotient) > np.iinfo(np.intp).max:
         raise OverflowError(f"{label} grid offset exceeds the platform index range")
     nearest = round(quotient)
-    # CaMa metadata stores some grid sizes at only eight decimal places
-    # (notably 1/60 degree as 0.01666667).  Across a global axis that textual
-    # rounding accumulates to a few thousandths of one cell.  Accept that
-    # documented precision loss while still rejecting any material fraction
-    # of a cell.
+    # Bounds and spacings are decimal text.  Accept their rounding, which
+    # across a global axis accumulates to a few thousandths of one cell,
+    # while still rejecting any material fraction of a cell.
     tolerance = max(
         512.0 * np.finfo(np.float64).eps * max(abs(quotient), 1.0),
         5.0e-7 * max(abs(quotient), 1.0),
@@ -160,7 +172,7 @@ def _read_region_parameters(
         lines = stream.readlines()
     if len(lines) < 8:
         raise ValueError("params.txt must contain at least eight lines")
-    gsize = float(lines[3].split()[0])
+    gsize = _exact_spacing(float(lines[3].split()[0]))
     west = float(lines[4].split()[0])
     east = float(lines[5].split()[0])
     south = float(lines[6].split()[0])
@@ -235,6 +247,20 @@ def _read_cama_catchments(
     return catchment_id, nx, ny, nextxy_data
 
 
+class _TileCrop(NamedTuple):
+    """The part of one tile inside the region: pixels ``x``, ``y`` of the tile,
+    ``region_x`` and ``region_y`` pixels from the region's north-west corner."""
+
+    name: str
+    shape: tuple[int, int]
+    west: float
+    north: float
+    x: slice
+    y: slice
+    region_x: int
+    region_y: int
+
+
 class _HiresTilePixels(NamedTuple):
     """Valid pixels of one tile; pixel ``k`` sits at
     ``(lon[x_index[k]], lat[y_index[k]])``."""
@@ -286,6 +312,50 @@ def _lowres_cell_areas(
     return areas
 
 
+def _index_offset(
+    directory: Path,
+    crops: list[_TileCrop],
+    offset: tuple[int, int] | None,
+    cells_per_pixel: float,
+    precision: str,
+) -> tuple[int, int]:
+    """What to subtract from the catchment indices of a region's tiles.
+
+    Tiles of the global map hold global indices, ``offset`` beyond the
+    region's own, which CaMa's ``combine_hires`` writes into the tiles it cuts
+    out; the files do not say which. Most pixels drain to the cell they lie
+    in, so the reading that places them there is the right one. It is chosen
+    once for the whole map: a single tile may drain mostly to a neighbour.
+    """
+
+    if offset in {None, (0, 0)}:
+        return 0, 0
+    active = regional = shifted = 0
+    for crop in crops:
+        catchments = read_map(
+            directory / f"{crop.name}.catmxy.bin", (*crop.shape, 2), precision=precision
+        )[crop.x, crop.y]
+        x, y = (
+            np.floor((start + np.arange(count) + 0.5) * cells_per_pixel).astype("i4")
+            for start, count in zip(
+                (crop.region_x, crop.region_y), catchments.shape[:2], strict=True
+            )
+        )
+        dx = catchments[:, :, 0] - 1 - x[:, None]
+        dy = catchments[:, :, 1] - 1 - y
+        active += np.count_nonzero(catchments[:, :, 0] > 0)
+        regional += np.count_nonzero((dx == 0) & (dy == 0))
+        shifted += np.count_nonzero((dx == offset[0]) & (dy == offset[1]))
+    if active and max(regional, shifted) <= 2 * min(regional, shifted):
+        raise ValueError(
+            f"cannot tell whether the catmxy tiles in {directory} hold the "
+            f"region's own or global indices: of {active} active pixels "
+            f"{regional} lie in their cell as regional and {shifted} as global "
+            "indices"
+        )
+    return offset if shifted > regional else (0, 0)
+
+
 def _cama_hires_tiles(
     map_dir: Path,
     nx: int,
@@ -296,8 +366,8 @@ def _cama_hires_tiles(
     mapinfo_txt: str,
     hires_idx_precision: str,
     map_precision: str,
-) -> list[_HiresTilePixels]:
-    """Decode every tile's valid pixels with per-axis coordinates."""
+) -> Iterator[_HiresTilePixels]:
+    """Decode the valid pixels with per-axis coordinates, one tile at a time."""
 
     hires_map_dir = map_dir / hires_tag
     with open(hires_map_dir / mapinfo_txt) as f:
@@ -306,79 +376,27 @@ def _cama_hires_tiles(
     if narea < 1:
         raise ValueError(f"{mapinfo_txt} must describe at least one tile")
 
-    if narea == 1:
-        data = loc_lines[2].split()
-        tile_nx, tile_ny = int(data[6]), int(data[7])
-        west, east = float(data[2]), float(data[3])
-        south, north = float(data[4]), float(data[5])
-        csize = float(data[8])
-        _validate_grid_extent(west, east, csize, tile_nx, label="hires longitude")
-        _validate_grid_extent(
-            south, north, csize, tile_ny, label="hires latitude", latitude=True
+    if narea == 1 and not (map_dir / "params.txt").exists():
+        # The one tile of a map without the file is the region.
+        reg_west, reg_east, reg_south, reg_north = map(float, loc_lines[2].split()[2:6])
+        gsize = (reg_east - reg_west) / nx
+    else:
+        gsize, reg_west, reg_east, reg_south, reg_north = _read_region_parameters(
+            map_dir, nx, ny
         )
 
-        hires_lon = west + (np.arange(tile_nx, dtype=np.float64) + 0.5) * csize
-        hires_lat = north - (np.arange(tile_ny, dtype=np.float64) + 0.5) * csize
-
-        tile_name = data[1]
-        grid_area, catm = _read_hires_tile(
-            hires_map_dir,
-            tile_name,
-            tile_nx,
-            tile_ny,
-            area_precision=map_precision,
-            index_precision=hires_idx_precision,
+    # The region's place in the global grid, which starts at (-180, 90).
+    try:
+        global_offset = (
+            _grid_offset(reg_west + 180.0, gsize, label="CaMa western edge"),
+            _grid_offset(90.0 - reg_north, gsize, label="CaMa northern edge"),
         )
+    except ValueError:
+        global_offset = None  # in no global map: the indices are its own
+    spacing = float(loc_lines[2].split()[8])
+    csize = _exact_spacing(spacing)
 
-        valid = catm[:, :, 0] > 0
-        x_idx, y_idx = np.where(valid)
-        catm_x = catm[x_idx, y_idx, 0].astype(np.int64, copy=False) - 1
-        catm_y = catm[x_idx, y_idx, 1].astype(np.int64, copy=False) - 1
-        if np.any(catm_x >= nx) or np.any(catm_y >= ny):
-            raise ValueError(
-                f"{tile_name}.catmxy.bin contains catchment indices outside "
-                f"the ({nx}, {ny}) CaMa grid"
-            )
-        _require_active_catchments(
-            nextxy_data,
-            catm_x,
-            catm_y,
-            label=f"{tile_name}.catmxy.bin",
-        )
-        catchment_id_hires = np.ravel_multi_index((catm_x, catm_y), (nx, ny))
-        return [
-            _HiresTilePixels(
-                catchment_id_hires,
-                _pixel_areas_m2(grid_area, x_idx, y_idx),
-                hires_lon,
-                hires_lat,
-                x_idx,
-                y_idx,
-            )
-        ]
-
-    # --- Multi-tile hires map (catmxy stores global indices) ---
-    gsize, reg_west, reg_east, reg_south, reg_north = _read_region_parameters(
-        map_dir, nx, ny
-    )
-
-    # Regional map is a subset of the global grid starting at (-180, 90).
-    global_x_offset = _grid_offset(
-        reg_west - (-180.0),
-        gsize,
-        label="CaMa western global offset",
-    )
-    global_y_offset = _grid_offset(
-        90.0 - reg_north,
-        gsize,
-        label="CaMa northern global offset",
-    )
-    csize = float(loc_lines[2].split()[8])
-    if not np.isfinite(csize) or csize <= 0.0:
-        raise ValueError("hires tile spacing must be finite and positive")
-
-    tiles: list[_HiresTilePixels] = []
-    plans = []
+    crops: list[_TileCrop] = []
     occupied_tiles: list[tuple[str, int, int, int, int]] = []
 
     for i in range(narea):
@@ -387,7 +405,7 @@ def _cama_hires_tiles(
         tw, te = float(data[2]), float(data[3])
         ts, tn = float(data[4]), float(data[5])
         tnx, tny = int(data[6]), int(data[7])
-        tile_csize = float(data[8])
+        tile_csize = _exact_spacing(float(data[8]))
         if tile_csize != csize:
             raise ValueError("all hires tiles must use the same grid spacing")
         _validate_grid_extent(tw, te, csize, tnx, label=f"tile {tile_name} longitude")
@@ -463,54 +481,68 @@ def _cama_hires_tiles(
             )
         )
 
-        plans.append((tile_name, tnx, tny, tw, tn, ix_start, ix_end, iy_start, iy_end))
+        crops.append(
+            _TileCrop(
+                tile_name,
+                (tnx, tny),
+                tw,
+                tn,
+                slice(ix_start, ix_end),
+                slice(iy_start, iy_end),
+                region_x0,
+                region_y0,
+            )
+        )
 
-    for tile_name, tnx, tny, tw, tn, ix_start, ix_end, iy_start, iy_end in plans:
+    offset = _index_offset(
+        hires_map_dir,
+        crops,
+        global_offset,
+        csize / gsize,
+        hires_idx_precision,
+    )
+    # Pixels of a global map may drain to a cell outside the region, but not
+    # outside the globe; a region's own indices all lie inside it.
+    if offset == global_offset:
+        limits = round(360.0 / gsize), round(180.0 / gsize)
+    else:
+        limits = nx, ny
+
+    for crop in crops:
+        label = f"{crop.name}.catmxy.bin"
         tile_grdare, tile_catmxy = _read_hires_tile(
             hires_map_dir,
-            tile_name,
-            tnx,
-            tny,
+            crop.name,
+            *crop.shape,
             area_precision=map_precision,
             index_precision=hires_idx_precision,
         )
+        sub_catmxy = tile_catmxy[crop.x, crop.y]
+        sub_grdare = tile_grdare[crop.x, crop.y]
+        columns = np.arange(crop.x.start, crop.x.stop, dtype=np.float64)
+        rows = np.arange(crop.y.start, crop.y.stop, dtype=np.float64)
 
-        sub_catmxy = tile_catmxy[ix_start:ix_end, iy_start:iy_end, :]
-        sub_grdare = tile_grdare[ix_start:ix_end, iy_start:iy_end]
-
-        sub_lon = tw + (np.arange(ix_start, ix_end, dtype=np.float64) + 0.5) * csize
-        sub_lat = tn - (np.arange(iy_start, iy_end, dtype=np.float64) + 0.5) * csize
-
-        valid = sub_catmxy[:, :, 0] > 0
-        xi, yi = np.where(valid)
+        xi, yi = np.where(sub_catmxy[:, :, 0] > 0)
+        vx = sub_catmxy[xi, yi, 0].astype(np.int64, copy=False)
+        vy = sub_catmxy[xi, yi, 1].astype(np.int64, copy=False)
+        if np.any(vx > limits[0]) or np.any(vy > limits[1]):
+            raise ValueError(
+                f"{label} contains catchment indices outside the {limits} CaMa grid"
+            )
+        vx, vy = vx - 1 - offset[0], vy - 1 - offset[1]
+        in_region = (vx >= 0) & (vx < nx) & (vy >= 0) & (vy < ny)
+        xi, yi, vx, vy = xi[in_region], yi[in_region], vx[in_region], vy[in_region]
         if len(xi) == 0:
             continue
-
-        vx = sub_catmxy[xi, yi, 0].astype(np.int64, copy=False) - 1 - global_x_offset
-        vy = sub_catmxy[xi, yi, 1].astype(np.int64, copy=False) - 1 - global_y_offset
-        in_region = (vx >= 0) & (vx < nx) & (vy >= 0) & (vy < ny)
-        xi_r, yi_r = xi[in_region], yi[in_region]
-        vx_r, vy_r = vx[in_region], vy[in_region]
-        if len(xi_r) == 0:
-            continue
-        _require_active_catchments(
-            nextxy_data,
-            vx_r,
-            vy_r,
-            label=f"{tile_name}.catmxy.bin",
+        _require_active_catchments(nextxy_data, vx, vy, label=label)
+        yield _HiresTilePixels(
+            np.ravel_multi_index((vx, vy), (nx, ny)),
+            _pixel_areas_m2(sub_grdare, xi, yi),
+            crop.west + (columns + 0.5) * spacing,
+            crop.north - (rows + 0.5) * spacing,
+            xi,
+            yi,
         )
-
-        tiles.append(
-            _HiresTilePixels(
-                np.ravel_multi_index((vx_r, vy_r), (nx, ny)),
-                _pixel_areas_m2(sub_grdare, xi_r, yi_r),
-                sub_lon,
-                sub_lat,
-                xi_r,
-                yi_r,
-            )
-        )
-    return tiles
 
 
 def _cama_hires_source_cells(
@@ -520,21 +552,20 @@ def _cama_hires_source_cells(
     nextxy_data: np.ndarray,
     source: RegularGrid,
     *,
-    allow_oob: bool,
     target_ids: np.ndarray,
     hires_tag: str = "1min",
     mapinfo_txt: str = "location.txt",
     hires_idx_precision: str = "<i2",
     map_precision: str = "<f4",
-) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+) -> Iterator[tuple[np.ndarray, np.ndarray, np.ndarray]]:
     """Decode hires pixels directly into target rows and ``source`` cells.
 
     Each tile's longitude and latitude axes are located on ``source`` once
-    and gathered per pixel, so no per-pixel coordinates are built. Returns
-    ``(target_row, area_m2, source_index)`` for every pixel whose catchment
-    is in ``target_ids``, with ``target_row`` indexing ``target_ids`` and
-    ``-1`` source cells for pixels outside the source grid (rejected unless
-    ``allow_oob``).
+    and gathered per pixel, so no per-pixel coordinates are built. Yields
+    ``(target_row, area_m2, source_index)`` of each tile's pixels whose
+    catchment is in ``target_ids``, with ``target_row`` indexing
+    ``target_ids`` and ``-1`` source cells for pixels outside the source
+    grid. One tile's pixels are held at a time.
     """
     tiles = _cama_hires_tiles(
         map_dir,
@@ -549,9 +580,6 @@ def _cama_hires_source_cells(
     order = np.argsort(target_ids, kind="stable")
     sorted_ids = target_ids[order]
     source_nx = source.x.size
-    rows: list[np.ndarray] = [np.empty(0, dtype=np.int64)]
-    areas: list[np.ndarray] = [np.empty(0, dtype=np.float64)]
-    cells: list[np.ndarray] = [np.empty(0, dtype=np.int64)]
     for tile in tiles:
         catchment_id = tile.catchment_id.astype(np.int64, copy=False)
         position = np.minimum(
@@ -563,17 +591,11 @@ def _cama_hires_source_cells(
             selected = np.zeros(catchment_id.shape, dtype=bool)
         ix = source._x_indices(tile.lon)[tile.x_index[selected]]
         iy = source._y_indices(tile.lat)[tile.y_index[selected]]
-        cells.append(np.where((ix >= 0) & (iy >= 0), iy * source_nx + ix, -1))
-        rows.append(order[position[selected]].astype(np.int64, copy=False))
-        areas.append(tile.area[selected])
-    source_index = np.concatenate(cells)
-    if not allow_oob:
-        bad = int(np.count_nonzero(source_index < 0))
-        if bad:
-            raise ValueError(
-                f"{bad}/{source_index.size} points fall outside the source grid"
-            )
-    return np.concatenate(rows), np.concatenate(areas), source_index
+        yield (
+            order[position[selected]].astype(np.int64, copy=False),
+            tile.area[selected],
+            np.where((ix >= 0) & (iy >= 0), iy * source_nx + ix, -1),
+        )
 
 
 def _cama_cell_targets(
@@ -589,8 +611,8 @@ def _cama_cell_targets(
     Returns ``(bounds, area_m2)`` per target: ``(west, east, south, north)``
     of each catchment's ``(nx, ny)`` grid cell and the area it represents
     (see :func:`_lowres_cell_areas`). Edges are interpolated between the
-    region bounds so the eight-decimal ``params.txt`` cell size does not
-    accumulate across the grid.
+    region bounds so a rounded ``params.txt`` cell size does not accumulate
+    across the grid.
     """
     csize, west, east, south, north = _read_region_parameters(map_dir, nx, ny)
     x_idx, y_idx = np.unravel_index(target_ids, (nx, ny))

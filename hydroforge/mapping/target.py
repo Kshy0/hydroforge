@@ -30,12 +30,13 @@ from pydantic import (
 from hydroforge.core.arrays import (
     canonical_float64,
     canonical_ids,
+    has_duplicates,
     immutable_array,
     immutable_metadata,
     positive_finite_float64,
 )
 from hydroforge.core.validation import HydroForgeModel
-from hydroforge.mapping.grid import RegularGrid, _has_duplicates
+from hydroforge.mapping.grid import RegularGrid
 
 
 def _cell_size(value: Any) -> tuple[float, float] | None:
@@ -97,7 +98,7 @@ class TargetSupport(HydroForgeModel):
     @model_validator(mode="after")
     def _validate_target(self) -> Self:
         n_target = self.target_ids.size
-        if _has_duplicates(self.target_ids):
+        if has_duplicates(self.target_ids):
             raise ValueError("target_ids must be unique")
         if self.bounds is not None:
             object.__setattr__(
@@ -125,7 +126,7 @@ class TargetSupport(HydroForgeModel):
         if self.target_shape is not None:
             if self.flat_indices.size != n_target:
                 raise ValueError("flat_indices size does not match target_ids")
-            if _has_duplicates(self.flat_indices):
+            if has_duplicates(self.flat_indices):
                 raise ValueError("flat_indices must be unique")
             extent = self.target_shape[0] * self.target_shape[1]
             if self.flat_indices.size and (

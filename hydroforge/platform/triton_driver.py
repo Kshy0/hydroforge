@@ -319,6 +319,8 @@ def triton_call_device(
                 f"Triton buffers must share the bound device {device}; "
                 f"got {value.device}"
             )
+        elif device.index is None:
+            device = value.device  # "cuda" is one device, whichever comes first
     if device is None:
         from triton.runtime import driver
 

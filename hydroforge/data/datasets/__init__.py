@@ -24,6 +24,7 @@ from hydroforge.data.datasets.keys import (
 from hydroforge.data.datasets.netcdf import NetCDFDataset
 from hydroforge.data.datasets.plan import SourceChunk
 from hydroforge.data.datasets.space import GridSpace, PointSpace
+from hydroforge.data.datasets.zarr import ZarrDataset
 
 __all__ = [
     "DailyBinDataset",
@@ -36,6 +37,7 @@ __all__ = [
     "NetCDFDataset",
     "PointSpace",
     "SourceChunk",
+    "ZarrDataset",
     "daily_time_to_key",
     "export_catchment_data",
     "export_climatology",

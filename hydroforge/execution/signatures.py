@@ -102,14 +102,18 @@ def _input_storage_signature(runtime: ModelRuntime) -> tuple[Any, ...]:
         fields.append(
             (
                 name,
-                "netcdf",
+                declared.backend,
                 declared.dimensions,
                 declared.shape,
                 declared.dtype,
                 declared.alignment_dim,
                 signature_value(declared.alignment_indices),
-                identity.size,
-                identity.mtime_ns,
+                # A remote store carries no identity; its URL tells it apart.
+                *(
+                    (str(declared.path),)
+                    if identity is None
+                    else (identity.size, identity.mtime_ns)
+                ),
             )
         )
     return (tuple(fields), tuple(sorted(proxy.injected_vars)))
@@ -212,10 +216,15 @@ def declaration_signature(runtime: ModelRuntime) -> tuple[Any, ...]:
             "output",
             config.experiment,
             None if config.dir is None else str(config.dir.absolute()),
-            config.workers,
+            config.effective_workers,
             config.split_by_year,
             config.max_pending_steps,
             config.sink,
+            config.netcdf_layout,
+            config.effective_checkpoint_format,
+            # Store access options may hold credentials and change no result.
+            signature_value(config.zarr.model_dump(exclude={"storage_options"})),
+            signature_value(config.adios2.model_dump()),
             config.result_device.type,
         ),
         ("calendar", plan.calendar),

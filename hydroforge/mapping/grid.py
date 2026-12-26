@@ -35,13 +35,6 @@ from hydroforge.io.netcdf.options import ensure_hdf5_plugins
 _GLOBAL_LONGITUDE_ATOL = 2.0 * float(np.finfo(np.float32).eps) * 360.0
 
 
-def _has_duplicates(values: np.ndarray) -> bool:
-    """Exact duplicate test; a sort is much cheaper than ``np.unique`` here."""
-
-    ordered = np.sort(values, axis=None)
-    return bool(np.any(ordered[1:] == ordered[:-1]))
-
-
 def _as_axis_names(names: Any) -> tuple[str, ...]:
     if type(names) is str:
         result = (names,)
@@ -305,8 +298,11 @@ def _netcdf_axes_are_geographic(x_axis, y_axis) -> bool:
     }
 
 
-def _wrap_longitude_like(values: np.ndarray, axis: np.ndarray) -> np.ndarray:
-    center = 0.5 * (float(np.min(axis)) + float(np.max(axis)))
+def _wrap_longitude_into(values: np.ndarray, bounds: np.ndarray) -> np.ndarray:
+    """Shift longitudes by whole turns to within half a turn of the cells'
+    middle, which leaves every point inside them in place."""
+
+    center = 0.5 * (float(np.min(bounds)) + float(np.max(bounds)))
     return values + 360.0 * np.floor((center - values) / 360.0 + 0.5)
 
 
@@ -506,7 +502,7 @@ class RegularGrid(HydroForgeModel):
         periodic_x = self._periodic_x
         normalize_longitude = bool(self.is_geographic)
         if normalize_longitude:
-            x_val = _wrap_longitude_like(x_val, self.x)
+            x_val = _wrap_longitude_into(x_val, self.x_bounds)
 
         x_ascending = self.x.size == 1 or self.x[1] > self.x[0]
         ix = _index_axis_points(

@@ -12,9 +12,11 @@ from hydroforge.kernels.cuda import (
     CudaKernel,
     CudaSource,
     CudaWorkspace,
+    cuda_functions,
 )
 from hydroforge.kernels.metal import MetalKernel
 from hydroforge.kernels.registry import BackendRegistry
+from hydroforge.kernels.slots import SLOTS_HEADER, running_slots, with_slots
 from hydroforge.kernels.spec import (
     KernelSpec,
     KernelWorkspace,
@@ -42,14 +44,18 @@ __all__ = [
     "KernelSpec",
     "KernelWorkspace",
     "MetalKernel",
+    "SLOTS_HEADER",
     "TorchKernel",
     "TritonKernel",
     "TritonProgram",
     "TritonSequence",
     "constant",
+    "cuda_functions",
     "launch_triton_kernel",
     "literal_value",
     "module_enabled",
     "module_flag",
     "output_requested",
+    "running_slots",
+    "with_slots",
 ]

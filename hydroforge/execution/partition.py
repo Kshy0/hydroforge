@@ -17,7 +17,7 @@ from numba import njit
 from pydantic import model_validator
 
 from hydroforge.compiler.partition import bare, coordinate_is_partitioned
-from hydroforge.core.arrays import immutable_array
+from hydroforge.core.arrays import has_duplicates, immutable_array
 from hydroforge.core.validation import HydroForgeModel
 
 if TYPE_CHECKING:
@@ -279,7 +279,7 @@ class PartitionRuntime:
             if name not in source:
                 continue
             values = _host_ids(source.value(name)).reshape(-1)
-            if np.unique(values).size != values.size:
+            if has_duplicates(values):
                 raise ValueError(
                     f"Inverse reference field {name!r} must contain unique "
                     "target references"
@@ -521,6 +521,11 @@ class PartitionRuntime:
         if halo is None:
             return np.zeros(0, dtype=np.int64)
         return halo[1][self.spatial_rank]
+
+    def group_size(self, coordinate: str) -> int:
+        """Rows of the complete coordinate, over all ranks."""
+
+        return int(self._coordinate_group_values(coordinate).size)
 
     def rank_indices(self, coordinate: str) -> np.ndarray:
         cached = self._rank_indices.get(coordinate)

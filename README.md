@@ -8,16 +8,26 @@ input preparation tools, forcing interfaces, and model options.
 
 ## Installation
 
-Python 3.11+ is required. Install a PyTorch build for your device, then
-HydroForge and your chosen model package:
+Python 3.11+ is required. Install a PyTorch build for your device first. The lowest
+versions we test and support are PyTorch 2.14 with Triton 3.8, and the oldest GPU is
+the V100. Lower versions are not ruled out and may work; they are simply untested.
+
+The V100 needs the CUDA 12.6 build of PyTorch 2.14, the last release that supports it:
+
+```bash
+pip install torch==2.14.1 --index-url https://download.pytorch.org/whl/cu126
+```
+
+Then install HydroForge and your chosen model package:
 
 ```bash
 pip install git+https://github.com/Kshy0/hydroforge.git
 ```
 
-The Triton backend also needs a compatible Triton installation. Follow the
-model package's installation instructions for supported devices, backends,
-and any additional runtime data.
+PyTorch installs Triton with its Linux CUDA builds. pip asks for the tested versions
+and would replace a lower PyTorch; to keep yours, add `--no-deps` and install the other
+dependencies yourself. Follow the model package's installation instructions for
+supported devices, backends, and any additional runtime data.
 
 For a local HydroForge checkout:
 
@@ -25,6 +35,14 @@ For a local HydroForge checkout:
 git clone https://github.com/Kshy0/hydroforge.git
 cd hydroforge
 pip install -e .
+```
+
+Optional storage backends are installed lazily via extras:
+
+```bash
+pip install -e '.[zarr]'       # Zarr v3 sharded stores & ZarrDataset
+pip install -e '.[zarr-cloud]' # Zarr v3 with cloud/object-store backends
+pip install -e '.[adios2]'     # ADIOS2 BP5 rank-local stores (torchrun-compatible, no MPI required)
 ```
 
 ## Backend and precision
@@ -151,7 +169,41 @@ one point dimension.
 
 Choose ranges within your domain. Distributed outputs contain owned rows
 only. For point-based models, `hydroforge.io.MultiRankStatsReader` reads
-saved point series across rank files by point ID.
+saved point series across rank files by point ID and auto-detects NetCDF4,
+Zarr v3, and ADIOS2 BP5 rank stores.
+
+### Storage backends
+
+`OutputConfig.sink` selects the streaming output backend:
+
+- **`sink="netcdf"`** (default): Writes NetCDF4 files. Set
+  `netcdf_layout="rank_bundle"` to pack all variables of each rank into one
+  grouped `output_rank{r}[_{year}].nc` file (written by at most one worker;
+  `workers=None` resolves to 1), and `staging_dir="auto"` to stage
+  batches on node-local storage when `dir` resides on a shared filesystem
+  (Lustre, NFS, GPFS).
+- **`sink="zarr"`**: Writes Zarr v3 sharded stores (`rank_{r}[_{year}].zarr`,
+  one CF subgroup per variable) configured via `hydroforge.io.ZarrOptions`
+  (`compressor`, `sharding`, `spatial_tile_hint`, `store_url`). Opens directly
+  with `MultiRankStatsReader` or `xarray.open_zarr(..., group=..., zarr_format=3)`.
+  Gridded Zarr forcing uses `hydroforge.data.datasets.ZarrDataset` (single
+  store or time-sharded, local or cloud URI, with `utc_offset` and CF
+  unpacking), `export_catchment_data(..., format="zarr")` exports mapped
+  catchment series to Zarr v3, and `ExportedDataset(..., format="zarr" | "auto")`
+  reads them directly (including `selected`, `windowed`, `in_memory`, and
+  `export_quantiles`).
+- **`sink="adios2"`**: Writes ADIOS2 BP5 rank-local stores
+  (`output_rank{r}[_{year}].bp`) configured via `hydroforge.io.Adios2Options`
+  (`async_write="guided"`, `compressor="auto"`), with `workers=0` (the
+  default) or `workers=1`. Each rank writes its own store, so it works directly
+  under `torchrun` without MPI. A checkpoint closes the stores to make every
+  written step durable; the next step reopens them in append mode. Opens with
+  `MultiRankStatsReader` or
+  `xarray.open_dataset(..., engine="hydroforge-bp5", group=...)`.
+  `export_catchment_data(..., format="adios2")` exports mapped catchment series
+  to BP5, and `ExportedDataset(..., format="adios2" | "auto")` reads them
+  directly. Streaming converters `bp5_to_zarr`, `bp5_to_netcdf`, and
+  `zarr_to_netcdf` in `hydroforge.io` convert between formats with bounded memory.
 
 ## Checkpoints and restart
 
@@ -166,14 +218,17 @@ with closing(model.save_state()) as checkpoint:
 
 `save_state()` requires `OutputConfig(dir=...)` and currently supports
 non-ensemble models only. A checkpoint contains construction inputs and
-physical state. Record the continuation time and keep the same model options
-and opened modules.
+physical state. Set `OutputConfig(checkpoint_format="netcdf" | "zarr" | "adios2")`
+to choose the container format explicitly; by default it follows `sink` for
+file sinks (`"netcdf"` when `sink="memory"`). Record the continuation time and
+keep the same model options and opened modules.
 
-To restart, open `checkpoint_path` with `InputProxy.from_nc(..., lazy=True)`
-and construct the same model with that input. Supply a new
-`SimulationSchedule` starting at `restart_time`, the desired end time, and
-compatible forcing. The checkpoint does not choose the continuation schedule
-for you.
+To restart, open `checkpoint_path` with `InputProxy.from_nc(..., lazy=True)`,
+`InputProxy.from_zarr(..., lazy=True)`, or `InputProxy.from_bp5(..., lazy=True)`
+matching the checkpoint format, and construct the same model with that input.
+Supply a new `SimulationSchedule` starting at `restart_time`, the desired end
+time, and compatible forcing. The checkpoint does not choose the continuation
+schedule for you.
 
 ## Coupling modules
 

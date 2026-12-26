@@ -35,7 +35,7 @@ from hydroforge.core.time import (
 )
 from hydroforge.core.validation import frozen_dict
 from hydroforge.data.datasets.plan import DatasetPlan, SourceChunk
-from hydroforge.io.files import FileInspection
+from hydroforge.io.files import Inspection, variable_container
 from hydroforge.io.rank_output.schema import (
     COMMITTED_STEPS_ATTR,
     FORMAT_ATTR,
@@ -47,6 +47,7 @@ from hydroforge.io.rank_output.schema import (
     WORLD_SIZE_ATTR,
     RankFileHeader,
 )
+from hydroforge.io.zarr.options import StoreURL
 
 ReadOp = tuple[str, tuple[int, ...]]
 _UNSET = object()
@@ -56,12 +57,12 @@ _UNSET = object()
 class StorageLayout:
     """Files ``base_dir / f"{prefix}{time_to_key(time)}{suffix}"``."""
 
-    base_dir: Path
+    base_dir: Path | StoreURL
     prefix: str
     suffix: str
     time_to_key: Callable[[DateLike], str]
 
-    def path(self, key: str) -> Path:
+    def path(self, key: str) -> Path | StoreURL:
         return self.base_dir / f"{self.prefix}{key}{self.suffix}"
 
     def keys(self) -> Callable[[DateLike], str]:
@@ -301,12 +302,13 @@ def _file_calendar(time_variable: Any) -> str:
 
 
 def probe_calendar(
-    inspection: FileInspection,
+    inspection: Inspection,
     layout: StorageLayout,
     variable: str,
     required: Sequence[DateLike],
     *,
     support_width: timedelta | None,
+    group: str | None = None,
 ) -> str | None:
     """Return the CF calendar of the first existing file the times need."""
 
@@ -323,8 +325,9 @@ def probe_calendar(
     if not probe:
         return None
     path = layout.path(probe[0])
-    with inspection.open_netcdf(path) as dataset:
-        return _file_calendar(_time_variable(dataset, path, variable))
+    with inspection.open_container(path) as dataset:
+        container = variable_container(dataset, variable, group=group)
+        return _file_calendar(_time_variable(container, path, variable))
 
 
 class TimelineScan:
@@ -332,7 +335,7 @@ class TimelineScan:
 
     def __init__(
         self,
-        inspection: FileInspection,
+        inspection: Inspection,
         layout: StorageLayout,
         *,
         variable: str,
@@ -340,6 +343,7 @@ class TimelineScan:
         template: type,
         inspect_variable: Callable[[Any, Path], None],
         reference: DateLike | None = None,
+        group: str | None = None,
     ) -> None:
         self._inspection = inspection
         self._layout = layout
@@ -347,6 +351,7 @@ class TimelineScan:
         self._calendar = calendar
         self._template = template
         self._reference = reference
+        self._group = group
         self._inspect_variable = inspect_variable
         self._key = layout.keys()
         self._units: object = _UNSET
@@ -523,13 +528,16 @@ class TimelineScan:
     def _scan_files(self, keys: Iterable[str]) -> None:
         for key in sorted(set(keys).difference(self.file_times)):
             path = self._layout.path(key)
-            with self._inspection.open_netcdf(path) as dataset:
-                time_variable = _time_variable(dataset, path, self._variable)
-                self._check_units(dataset, path)
+            with self._inspection.open_container(path) as dataset:
+                container = variable_container(
+                    dataset, self._variable, group=self._group
+                )
+                time_variable = _time_variable(container, path, self._variable)
+                self._check_units(container, path)
                 self._check_calendar(_file_calendar(time_variable), path)
-                committed = self._committed_steps(dataset, time_variable, path)
+                committed = self._committed_steps(container, time_variable, path)
                 dates = self._dates(time_variable, path, key, committed)
-                self._inspect_variable(dataset, path)
+                self._inspect_variable(container, path)
             duplicate = next((date for date in dates if date in self._seen), None)
             if duplicate is not None:
                 raise ValueError(

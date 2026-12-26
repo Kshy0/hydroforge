@@ -15,14 +15,16 @@ from its recorded state and the compound operations fold it as a sample at
 ``INNER_LAST`` would.  Recorded states need no reset at a close: the next
 window's first sample (``INNER_FIRST``) restarts them, and a settle only
 reads a window that has samples.  Sample weights accumulate in
-``SampleContext.weight_dtype``, which may be wider than the value dtype.  Printers spell the statements; every
-dialect runs the same operation sequence, so their results differ only where
-their NaN helpers do.
+``SampleContext.weight_dtype``, which may be wider than the value dtype.  A
+mean or sum with a carry slot adds each increment together with what rounding
+took from the earlier ones.  Printers spell the statements; every dialect runs
+the same operation sequence, so their results differ only where their NaN
+helpers do.
 """
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import torch
 
@@ -55,6 +57,7 @@ from hydroforge.statistics.storage import (
     InnerSlots,
     OperationSlots,
     StoragePlan,
+    records_inner,
 )
 
 INNER_FIRST = PhaseTest(int(SampleFlags.INNER_FIRST))
@@ -116,6 +119,66 @@ def _weighted_mean(
     )
 
 
+def accumulate(
+    reduction: Reduction,
+    role: str,
+    value: Expr,
+    dtype: torch.dtype,
+    state: str,
+    carry: str | None,
+    ctx: SampleContext,
+    first: Expr = INNER_FIRST,
+) -> tuple[tuple[Stmt, ...], Expr]:
+    """Fold one sample into the mean or sum stored in ``state``, which restarts
+    where ``first`` holds; return the statements and the new value.
+
+    With a ``carry`` the running value is ``state + carry``, and what a mean
+    carries fades with the older samples.
+    """
+
+    offset, zero = ctx.offset, Const(0, dtype)
+    old = ctx.local(f"{role}_old", dtype)
+    result = ctx.local(role, dtype)
+    value, weight = cast(value, dtype), cast(ctx.weight, dtype)
+    if reduction is Reduction.MEAN:
+        folded = _weighted_mean(old, value, dtype, ctx)
+    else:
+        increment = Binary("*", value, weight)
+        folded = Binary("+", old, increment)
+    head = Let(old, Select(first, zero, Load(state, offset, dtype)))
+    if carry is None:
+        return (head, Let(result, folded), Store(state, offset, result)), result
+    kept = carried = ctx.local(f"{role}_carried", dtype)
+    if reduction is Reduction.MEAN:
+        # Halved weights: their sum cannot overflow.
+        half = Const(0.5, dtype)
+        old_half = Binary("*", cast(ctx.old_weight, dtype), half)
+        new_half = Binary("*", weight, half)
+        share = Binary("/", new_half, Binary("+", old_half, new_half))
+        increment = Binary("*", Binary("-", value, old), share)
+        kept = Binary("*", carried, Binary("-", Const(1, dtype), share))
+    step = ctx.local(f"{role}_step", dtype)
+    moved = ctx.local(f"{role}_moved", dtype)
+    added = ctx.local(f"{role}_added", dtype)
+    finite = Compare("==", Binary("-", moved, moved), zero)
+    lost = Binary(
+        "+",
+        Binary("-", old, Binary("-", moved, added)),
+        Binary("-", step, added),
+    )
+    return (
+        head,
+        Let(carried, Select(first, zero, Load(carry, offset, dtype))),
+        Let(step, Binary("+", increment, kept)),
+        Let(moved, Binary("+", old, step)),
+        # Knuth's two-sum: ``old + step == moved + lost`` exactly.
+        Let(added, Binary("-", moved, old)),
+        Let(result, Select(finite, moved, folded)),
+        Store(state, offset, result),
+        Store(carry, offset, Select(finite, lost, zero)),
+    ), result
+
+
 def inner(
     reduction: Reduction,
     value: Expr,
@@ -128,7 +191,6 @@ def inner(
 
     offset = ctx.offset
     state = Load(slots.state, offset, dtype)
-    zero = Const(0, dtype)
     if reduction is Reduction.LAST:
         return (If(STEP_LAST, (Store(slots.state, offset, value),)),), value
     if reduction is Reduction.FIRST:
@@ -137,9 +199,10 @@ def inner(
             If(INNER_FIRST, (Store(slots.state, offset, value),)),
             Let(result, state),
         ), result
-    result = ctx.local(f"{reduction.value}_inner", dtype)
-    old = ctx.local(f"{reduction.value}_inner_old", dtype)
+    role = f"{reduction.value}_inner"
     if reduction in {Reduction.MAX, Reduction.MIN}:
+        result = ctx.local(role, dtype)
+        old = ctx.local(f"{role}_old", dtype)
         return (
             Let(old, state),
             Let(
@@ -150,16 +213,7 @@ def inner(
             ),
             Store(slots.state, offset, result),
         ), result
-    statements: list[Stmt] = [Let(old, Select(INNER_FIRST, zero, state))]
-    if reduction is Reduction.SUM:
-        weight = cast(ctx.weight, dtype)
-        statements.append(
-            Let(result, Binary("+", old, Binary("*", cast(value, dtype), weight)))
-        )
-    else:
-        statements.append(Let(result, _weighted_mean(old, value, dtype, ctx)))
-    statements.append(Store(slots.state, offset, result))
-    return tuple(statements), result
+    return accumulate(reduction, role, value, dtype, slots.state, slots.carry, ctx)
 
 
 def _simple(
@@ -170,28 +224,13 @@ def _simple(
     ctx: SampleContext,
 ) -> tuple[Stmt, ...]:
     offset, out = ctx.offset, slots.output
-    zero = Const(0, dtype)
     match operation.outer:
-        case Reduction.MEAN:
-            old = ctx.local("mean_old", dtype)
-            return (
-                Let(old, Select(INNER_FIRST, zero, Load(out, offset, dtype))),
-                Store(out, offset, _weighted_mean(old, value, dtype, ctx)),
+        case Reduction.MEAN | Reduction.SUM:
+            role = operation.outer.value
+            statements, _result = accumulate(
+                operation.outer, role, value, dtype, out, slots.carry, ctx
             )
-        case Reduction.SUM:
-            old = ctx.local("sum_old", dtype)
-            return (
-                Let(old, Select(INNER_FIRST, zero, Load(out, offset, dtype))),
-                Store(
-                    out,
-                    offset,
-                    Binary(
-                        "+",
-                        old,
-                        Binary("*", cast(value, dtype), cast(ctx.weight, dtype)),
-                    ),
-                ),
-            )
+            return statements
         case Reduction.MAX | Reduction.MIN:
             folded = Call(
                 _extremum(operation.outer), (Load(out, offset, dtype), value), dtype
@@ -348,31 +387,21 @@ def _compound(
     if operation.stores_index:
         return _arg(operation, value, dtype, slots, ctx)
     match operation.outer:
-        case Reduction.MEAN:
-            count = cast(ctx.macro_steps, dtype)
+        case Reduction.MEAN | Reduction.SUM:
+            # Every inner window counts alike.
             one = Const(1, dtype)
-            candidate = cast(value, dtype)
-            folded = Call(
-                "weighted_mean",
-                (Load(out, offset, dtype), Binary("-", count, one), candidate, one),
+            earlier = Binary("-", cast(ctx.macro_steps, dtype), one)
+            statements, _result = accumulate(
+                operation.outer,
+                operation.spelling,
+                value,
                 dtype,
+                out,
+                slots.carry,
+                replace(ctx, weight=one, old_weight=earlier),
+                OUTER_FIRST,
             )
-            return (Store(out, offset, Select(OUTER_FIRST, candidate, folded)),)
-        case Reduction.SUM:
-            candidate = cast(value, dtype)
-            return (
-                If(
-                    OUTER_FIRST,
-                    (Store(out, offset, candidate),),
-                    (
-                        Store(
-                            out,
-                            offset,
-                            Binary("+", Load(out, offset, dtype), candidate),
-                        ),
-                    ),
-                ),
-            )
+            return statements
         case Reduction.MAX | Reduction.MIN:
             folded = Call(
                 _extremum(operation.outer), (Load(out, offset, dtype), value), dtype
@@ -422,16 +451,12 @@ def variable_update(
     statements: list[Stmt] = []
     results: dict[Reduction, Expr] = {}
     for reduction in _inner_reductions(operations):
-        slots = StoragePlan.inner_slots(variable, reduction, operations)
+        slots = StoragePlan.inner_slots(variable, reduction, operations, dtype)
         recorded, results[reduction] = inner(reduction, value, dtype, slots, ctx)
         statements.extend(recorded)
     for operation in operations:
-        if (
-            operation.inner is None
-            and operation.outer is Reduction.MEAN
-            and Reduction.MEAN in results
-        ):
-            # The inner mean already recorded this window in the same slots.
+        if any(records_inner(operation, reduction) for reduction in results):
+            # The inner reduction recorded this window in the same slots.
             continue
         sampled = value if operation.inner is None else results[operation.inner]
         statements.extend(
@@ -439,7 +464,7 @@ def variable_update(
                 operation,
                 sampled,
                 dtype,
-                StoragePlan.operation_slots(variable, operation),
+                StoragePlan.operation_slots(variable, operation, dtype),
                 ctx,
             )
         )
@@ -462,7 +487,7 @@ def variable_settle(
     statements: list[Stmt] = []
     results: dict[Reduction, Expr] = {}
     for reduction in _inner_reductions(operations):
-        slots = StoragePlan.inner_slots(variable, reduction, operations)
+        slots = StoragePlan.inner_slots(variable, reduction, operations, dtype)
         result = ctx.local(f"{reduction.value}_inner", dtype)
         statements.append(Let(result, Load(slots.state, ctx.offset, dtype)))
         results[reduction] = result
@@ -473,7 +498,7 @@ def variable_settle(
                     operation,
                     results[operation.inner],
                     dtype,
-                    StoragePlan.operation_slots(variable, operation),
+                    StoragePlan.operation_slots(variable, operation, dtype),
                     ctx,
                 )
             )

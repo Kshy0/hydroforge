@@ -1,0 +1,11 @@
+# LICENSE HEADER MANAGED BY add-license-header
+# Copyright (c) 2025 Shengyu Kang (Wuhan University)
+# Licensed under the Apache License, Version 2.0
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+
+"""ADIOS2 BP5 storage backend helpers (lazy optional dependency)."""
+
+from hydroforge.io.adios2.options import Adios2Options
+
+__all__ = ["Adios2Options"]

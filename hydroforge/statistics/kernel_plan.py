@@ -104,6 +104,7 @@ from hydroforge.statistics.phases import (
 from hydroforge.statistics.point_clock import TWO_DAYS, KernelClock
 from hydroforge.statistics.reductions import (
     SampleContext,
+    accumulate,
     variable_settle,
     variable_update,
 )
@@ -218,12 +219,15 @@ class Count:
 
 @dataclass(frozen=True, slots=True)
 class StatisticsKernel:
-    """One entry: buffers bind by parameter name, scalars by ``scalars``."""
+    """One entry: buffers bind by parameter name, scalars by ``scalars``.
+
+    ``lanes`` is the number of tile lanes one unit of ``extent`` spans."""
 
     function: KernelFunction
     scalars: Mapping[str, Count]
     extent: Count
     phase_mask: int | None
+    lanes: int = 1
 
 
 @dataclass(frozen=True, slots=True)
@@ -363,15 +367,13 @@ def _clock_update(
     value: Expr,
     dtype: torch.dtype,
     point: Expr,
-    offset: Expr,
-    names: Names,
-    prefix: str,
+    ctx: SampleContext,
     controls: Mapping[str, Param],
 ) -> tuple[Stmt, ...]:
     """One sample of every operation of a variable on its points' local days.
 
     The whole step folds into one date per point; ``point`` is the element's
-    row in the clock table, ``offset`` its element in one ring slot.  See
+    row in the clock table, ``ctx.offset`` its element in one ring slot.  See
     :mod:`hydroforge.statistics.point_clock`.
     """
 
@@ -383,11 +385,8 @@ def _clock_update(
         _control_var(controls[item])
         for item in (CONTROL_CLOCK_BASE, CONTROL_CLOCK_MIDPOINT, CONTROL_CLOCK_PREVIOUS)
     )
-    weight = _control_var(controls[CONTROL_WEIGHT])
-
-    def local(role: str, kind: torch.dtype) -> Var:
-        return names.var(f"{prefix}_clock_{role}", kind)
-
+    ctx = replace(ctx, prefix=f"{ctx.prefix}_clock")
+    local = ctx.local
     shift, day, day_before, slot = (
         local(role, _CLOCK_INDEX) for role in ("shift", "day", "previous_day", "slot")
     )
@@ -420,30 +419,26 @@ def _clock_update(
             ),
         ),
         Let(slot, _ring(Binary("+", base, day), clock.ring)),
-        Let(index, Binary("+", Binary("*", cast(slot, _INDEX), numel), offset)),
+        Let(index, Binary("+", Binary("*", cast(slot, _INDEX), numel), ctx.offset)),
     ]
-    zero = Const(0, dtype)
+    ctx = replace(ctx, offset=index)
     for operation in variable.operations:
         out = StoragePlan.output(name, operation.spelling)
         match operation.outer:
             case Reduction.MEAN | Reduction.SUM:
                 # A mean holds its sum weighted by substep width until the
                 # host divides it by the date's sampled seconds.
-                old = local(f"{operation.spelling}_old", dtype)
-                statements.extend(
-                    (
-                        Let(old, Select(first, zero, Load(out, index, dtype))),
-                        Store(
-                            out,
-                            index,
-                            Binary(
-                                "+",
-                                old,
-                                Binary("*", cast(value, dtype), cast(weight, dtype)),
-                            ),
-                        ),
-                    )
+                summed, _total = accumulate(
+                    Reduction.SUM,
+                    operation.spelling,
+                    value,
+                    dtype,
+                    out,
+                    StoragePlan.operation_slots(name, operation, dtype).carry,
+                    ctx,
+                    first,
                 )
+                statements.extend(summed)
             case Reduction.MAX | Reduction.MIN:
                 extremum = "nan_max" if operation.outer is Reduction.MAX else "nan_min"
                 folded = Call(extremum, (Load(out, index, dtype), value), dtype)
@@ -1051,9 +1046,7 @@ def _variable(
         statements.extend(variable_update(name, variable.operations, value, dtype, ctx))
     else:
         statements.extend(
-            _clock_update(
-                context, variable, value, dtype, point, offset, names, prefix, controls
-            )
+            _clock_update(context, variable, value, dtype, point, ctx, controls)
         )
     settle: tuple[Stmt, ...] = ()
     if any(operation.inner is not None for operation in variable.operations):
@@ -1109,7 +1102,10 @@ def _group(
     for variable in variables:
         name = variable.variable.name
         for slot in variable_slots(
-            name, variable.variable.operations, (), context.layouts[name].dtype
+            name,
+            variable.variable.operations,
+            (),
+            context.layouts[name].dtype,
         ):
             buffers[slot.name] = Param(
                 slot.name, context.storage[slot.name].dtype, "read_write"
@@ -1220,7 +1216,7 @@ def _full_entry(group: GroupKernel, members: Members) -> StatisticsKernel:
 
 
 def _indexed(
-    group: GroupKernel, body: tuple[Stmt, ...], factor: int
+    group: GroupKernel, body: tuple[Stmt, ...], factor: int, lanes: int = 1
 ) -> StatisticsKernel:
     index = group.output_index.name
     return StatisticsKernel(
@@ -1228,6 +1224,7 @@ def _indexed(
         {POINTS.name: Count(1, index)},
         Count(factor, index),
         group.phase_mask,
+        lanes,
     )
 
 
@@ -1269,15 +1266,17 @@ def _tile_entry(group: GroupKernel) -> StatisticsKernel:
 
     Level variables run on ``[point, level]`` tiles over a power-of-two level
     axis, so each point's levels are contiguous; a group with any of them
-    addresses its points as a column.
+    addresses its points as a column, and a block takes as many fewer points.
     """
 
+    lanes = 1
     batched: list[Stmt] = []
     shared: list[Stmt] = []
     for variable in group.variables:
         body = variable.body
         if variable.level_axis:
             width = 1 << (variable.levels - 1).bit_length()
+            lanes = max(lanes, width)
             levels = Compare("<", LEVEL, Const(variable.levels, _INDEX))
             body = (Block((Let(LEVEL, TileIndex(1, width)), If(levels, body))),)
         (batched if variable.batched else shared).extend(body)
@@ -1292,7 +1291,7 @@ def _tile_entry(group: GroupKernel) -> StatisticsKernel:
         _source_index(group),
         ForK(MEMBER, group.ensemble_size, tuple(batched)),
     )
-    return _indexed(group, body, 1)
+    return _indexed(group, body, 1, lanes)
 
 
 def _thread_entry(group: GroupKernel) -> StatisticsKernel:

@@ -43,6 +43,11 @@ Adaptive iteration
     exactly, advances the counter, flags an interval not complete after
     ``maximum_steps`` iterations, and continues while ticks remain and no
     error is set.
+Predicate iteration
+    ``begin`` clears the predicate, which the loop body sets to ask for
+    another iteration.  ``end`` advances the counter and continues while the
+    predicate is set and fewer than ``maximum_steps`` iterations ran.  Only
+    Metal compiles these; CUDA graphs capture the tensor operations.
 """
 
 from __future__ import annotations
@@ -106,7 +111,8 @@ def clock_ticks(seconds: float) -> int:
 
 
 NEXT = Var("next", _INT)
-"""The advanced counter (fixed) or continue value (adaptive) a rule declares."""
+"""The advanced counter (fixed) or continue value (adaptive, predicate) a rule
+declares."""
 
 
 def cell(param: Param) -> Load:
@@ -304,6 +310,27 @@ def adaptive_end(
                 _INT,
             ),
         ),
+        _store(continue_flag, NEXT),
+    )
+
+
+def predicate_end(
+    *, predicate: Load, counter: Load, continue_flag: Load, maximum_steps: Expr
+) -> tuple[Stmt, ...]:
+    """Advance a predicate loop; declares :data:`NEXT` (the continue value)."""
+
+    count = Var("count", counter.type)
+    more = Logical(
+        "and",
+        (
+            Compare("!=", predicate, Const(0, predicate.type)),
+            Compare("<", count, maximum_steps),
+        ),
+    )
+    return (
+        Let(count, Binary("+", counter, Const(1, _INT))),
+        _store(counter, count),
+        Let(NEXT, Cast(more, _INT)),
         _store(continue_flag, NEXT),
     )
 

@@ -273,7 +273,12 @@ def TensorField(
     )
     # A NaN default fills an unset placeholder; its bounds are not checked.
     if default is not _NO_FIELD_DEFAULT and default is not None and not nan_default:
-        violated = metadata.value_violations(torch.tensor(default))
+        # The precision a field takes is chosen with the model, not here.
+        violated = metadata.value_violations(
+            torch.tensor(
+                default, dtype=torch.float64 if type(default) is float else None
+            )
+        )
         if violated:
             raise ValueError(
                 f"TensorField default {default!r} violates "
@@ -1077,7 +1082,9 @@ class AbstractModule(HydroForgeModel, ABC):
 
         Implementations call ``context.stage`` when their declared tensor
         dimensions must change. The model commits every staged module
-        atomically after the ordered pass completes.
+        atomically after the ordered pass completes. Registered kernels may
+        be called here, for instance to test on the device whether anything
+        has to change.
         """
 
         del context

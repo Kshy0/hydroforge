@@ -32,7 +32,7 @@ from hydroforge.data.datasets.storage import (
     resolve_units,
 )
 from hydroforge.data.datasets.timeline import StorageLayout
-from hydroforge.data.datasets.values import MissingPolicy, convert
+from hydroforge.data.datasets.values import MissingPolicy, convert, source_zero
 from hydroforge.io.files import SourceFiles
 
 # A selection with at least one cell in this many of its latitude band reads
@@ -412,6 +412,9 @@ class DailyBinDataset(ForcingDataset):
             self._files.verify(path)
             blocks.append(data)
         return blocks[0] if len(blocks) == 1 else np.concatenate(blocks, axis=0)
+
+    def _source_zero(self) -> float:
+        return source_zero(*self._units)
 
     def _convert(self, values: np.ndarray) -> np.ndarray:
         unit_factor, unit_scale, unit_offset = self._units

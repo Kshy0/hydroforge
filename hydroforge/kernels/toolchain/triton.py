@@ -56,6 +56,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 from functools import cache, wraps
+from numbers import Real
 from pathlib import Path
 from typing import Any
 
@@ -541,11 +542,15 @@ class _TritonLaunchSignature:
     signature: inspect.Signature
     # ``None`` when the signature has kinds that need full ``bind_partial``.
     positional: tuple[str, ...] | None
-    float_defaults: frozenset[str]
+    number_defaults: frozenset[str]
 
 
 _TRITON_LAUNCH_SIGNATURES = _IdentityCache()
 _TRITON_LAUNCH_VARIANTS = _IdentityCache()
+
+
+def _is_number(value: Any) -> bool:
+    return isinstance(value, Real) and not isinstance(value, bool)
 
 
 def _triton_launch_signature(kernel: Any) -> _TritonLaunchSignature | None:
@@ -568,7 +573,7 @@ def _triton_launch_signature(kernel: Any) -> _TritonLaunchSignature | None:
             frozenset(
                 parameter.name
                 for parameter in parameters
-                if isinstance(parameter.default, float)
+                if _is_number(parameter.default)
             ),
         )
     return _TRITON_LAUNCH_SIGNATURES.put(kernel, layout)
@@ -580,7 +585,11 @@ def _declared_float_arguments(
     args: tuple[Any, ...],
     kwargs: dict[str, Any],
 ) -> frozenset[str]:
-    """Return declared names bound to Python floats, as ``bind_partial`` would."""
+    """Return declared names bound to Python numbers, as ``bind_partial`` would.
+
+    An int counts too: the variant chosen for the first launch also takes the
+    floats of later ones.
+    """
 
     if layout is None:
         return frozenset()
@@ -598,7 +607,7 @@ def _declared_float_arguments(
         return frozenset(
             name
             for name, value in bound.arguments.items()
-            if name in declared and isinstance(value, float)
+            if name in declared and _is_number(value)
         )
     if len(args) > len(positional) or any(
         name in kwargs for name in positional[: len(args)]
@@ -607,16 +616,16 @@ def _declared_float_arguments(
     names = {
         name
         for name, value in zip(positional, args)
-        if name in declared and isinstance(value, float)
+        if name in declared and _is_number(value)
     }
     names.update(
         name
         for name, value in kwargs.items()
-        if name in declared and name in parameters and isinstance(value, float)
+        if name in declared and name in parameters and _is_number(value)
     )
     names.update(
         name
-        for name in layout.float_defaults.intersection(declared)
+        for name in layout.number_defaults.intersection(declared)
         if name not in kwargs and name not in positional[: len(args)]
     )
     return frozenset(names)

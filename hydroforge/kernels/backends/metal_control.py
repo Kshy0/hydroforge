@@ -33,7 +33,9 @@ from hydroforge.kernels.codegen.ir import (
     Cast,
     Compare,
     Const,
+    If,
     KernelFunction,
+    Load,
     Param,
     Select,
     Store,
@@ -119,6 +121,94 @@ def statistics_control_command(
         old_weight=old_weight,
         accum_weight=accum_weight,
         phase=phase,
+    )
+
+
+# An iteration that starts after its loop ended leaves the counter negative.
+_OVERRUN = -(2**30)
+
+
+def _predicate_begin() -> KernelFunction:
+    params = (
+        Param("predicate", _INT, "write"),
+        Param("counter", _INT, "read_write"),
+        Param("continue_flag", _INT, "read"),
+    )
+    predicate, counter, continue_flag = map(cell, params)
+    ended = Compare("==", continue_flag, Const(0, _INT))
+    return KernelFunction(
+        "hf_predicate_begin",
+        params,
+        (
+            Store(predicate.buffer, Const(0), Const(0, _INT)),
+            If(ended, (Store(counter.buffer, Const(0), Const(_OVERRUN, _INT)),)),
+        ),
+    )
+
+
+def _predicate_end() -> KernelFunction:
+    params = (
+        Param("predicate", _INT, "read"),
+        Param("counter", _INT, "read_write"),
+        Param("continue_flag", _INT, "write"),
+        Param("execution_range", _INT, "read_write"),
+        Param("maximum_steps", _INT),
+    )
+    predicate, counter, continue_flag, execution_range = map(cell, params[:4])
+    return KernelFunction(
+        "hf_predicate_end",
+        params,
+        (
+            *loop_control.predicate_end(
+                predicate=predicate,
+                counter=counter,
+                continue_flag=continue_flag,
+                maximum_steps=Var("maximum_steps", _INT),
+            ),
+            Store(
+                execution_range.buffer,
+                Const(1),
+                Binary("*", NEXT, Load(execution_range.buffer, Const(2), _INT)),
+            ),
+        ),
+    )
+
+
+_PREDICATE_BEGIN = _predicate_begin()
+_PREDICATE_END = _predicate_end()
+
+
+def predicate_control_commands(
+    *,
+    predicate: torch.Tensor,
+    counter: torch.Tensor,
+    continue_flag: torch.Tensor,
+    execution_range: torch.Tensor,
+    maximum_steps: int,
+) -> tuple[MetalCommand, MetalCommand]:
+    """The commands around one iteration of a predicate loop's body.
+
+    ``execution_range`` is ``(location, length, commands)``: the end command
+    sets the length of the next iteration's command buffer range to
+    ``commands``, or to zero when the loop ends.  Should an iteration still
+    run after that, the begin command makes ``counter`` negative.
+    """
+
+    return (
+        _command(
+            _PREDICATE_BEGIN,
+            predicate=predicate,
+            counter=counter,
+            continue_flag=continue_flag,
+        ),
+        _command(
+            _PREDICATE_END,
+            predicate=predicate,
+            counter=counter,
+            continue_flag=continue_flag,
+            execution_range=execution_range,
+            maximum_steps=maximum_steps,
+        ),
     )
 
 

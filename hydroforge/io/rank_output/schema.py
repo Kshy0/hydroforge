@@ -18,22 +18,22 @@ from __future__ import annotations
 import math
 import re
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field, fields
 from pathlib import Path
 from types import MappingProxyType
-from typing import Any, Self
+from typing import Any, Literal, Self
 
 import numpy as np
 import torch
 
-from hydroforge.core.arrays import torch_to_numpy_dtype
+from hydroforge.core.arrays import has_duplicates, torch_to_numpy_dtype
 from hydroforge.core.naming import sanitize_symbol
-from hydroforge.io.netcdf.encoding import (
+from hydroforge.io.encoding import (
     COMPLETE_DATA_ATTR,
-    netcdf_dtype_encoding,
-    read_netcdf_values,
+    logical_dtype_encoding,
     saved_dtype,
 )
+from hydroforge.io.netcdf.encoding import read_netcdf_values
 from hydroforge.io.netcdf.options import (
     MIN_BLOSC_CHUNK_BYTES,
     plan_streaming_netcdf_chunks,
@@ -61,10 +61,40 @@ TIME_UNITS = "days since 1900-01-01 00:00:00"
 _NATIVE_INTEGERS = (int, np.int32, np.int64)
 
 
-def rank_file_name(variable: str, rank: int, year: int | None = None) -> str:
+RankStorage = Literal["netcdf", "netcdf_bundle", "zarr", "adios2"]
+# File name before the rank, and suffix, of each storage of an output ``{var}``;
+# all but per-variable NetCDF files hold every output of the rank.
+RANK_FILE_NAMES: Mapping[RankStorage, tuple[str, str]] = {
+    "netcdf": ("{var}_rank", ".nc"),
+    "netcdf_bundle": ("output_rank", ".nc"),
+    "zarr": ("rank_", ".zarr"),
+    "adios2": ("output_rank", ".bp"),
+}
+RankFormat = Literal["auto", "netcdf", "zarr", "adios2"]
+# The storages a reader looks for under each ``format``.
+FORMAT_STORAGES: Mapping[RankFormat, tuple[RankStorage, ...]] = {
+    "auto": ("netcdf", "netcdf_bundle", "zarr", "adios2"),
+    "netcdf": ("netcdf", "netcdf_bundle"),
+    "zarr": ("zarr",),
+    "adios2": ("adios2",),
+}
+
+
+def rank_file_name(
+    variable: str,
+    rank: int,
+    year: int | None = None,
+    *,
+    storage: RankStorage = "netcdf",
+) -> str:
     """Return the file name of one rank (and year) of an output variable."""
 
-    return f"{variable}_rank{rank}" + ("" if year is None else f"_{year}") + ".nc"
+    stem, suffix = RANK_FILE_NAMES[storage]
+    return (
+        f"{stem.format(var=variable)}{rank}"
+        + ("" if year is None else f"_{year}")
+        + suffix
+    )
 
 
 def parse_rank_file_name(
@@ -72,16 +102,36 @@ def parse_rank_file_name(
     variable: str,
     *,
     split_by_year: bool,
+    storage: RankStorage = "netcdf",
 ) -> tuple[int, int | None] | None:
     """Return ``(rank, year)`` of a :func:`rank_file_name`, else ``None``."""
 
-    pattern = rf"{re.escape(variable)}_rank(\d+)" + (
-        r"_(-?\d+)\.nc" if split_by_year else r"\.nc"
+    stem, suffix = RANK_FILE_NAMES[storage]
+    pattern = (
+        re.escape(stem.format(var=variable))
+        + r"(\d+)"
+        + (r"_(-?\d+)" if split_by_year else "")
+        + re.escape(suffix)
     )
     match = re.fullmatch(pattern, name)
     if match is None:
         return None
     return int(match.group(1)), int(match.group(2)) if split_by_year else None
+
+
+def output_components(variable: str, order: int) -> tuple[tuple[str, str, str], ...]:
+    """Return ``(file variable, long name, description suffix)`` per component.
+
+    An order-``k`` output stores each of its ``k`` components separately.
+    """
+
+    safe_name = sanitize_symbol(variable)
+    if order == 1:
+        return ((safe_name, variable, ""),)
+    return tuple(
+        (f"{safe_name}_{index}", f"{variable}_{index}", f" [rank {index}]")
+        for index in range(order)
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -247,13 +297,15 @@ def read_point_coordinate(
     if values.dtype.kind == "u" and np.any(values > np.iinfo(np.int64).max):
         raise OverflowError(f"coordinate {name!r} contains values outside int64 range")
     coordinate = np.array(values, dtype=np.int64, order="C", copy=True)
-    if np.unique(coordinate).size != coordinate.size:
+    if has_duplicates(coordinate):
         raise ValueError(f"coordinate {name!r} contains duplicate IDs")
     return name, coordinate
 
 
 @dataclass(frozen=True, slots=True)
-class NetCDFSchema:
+class OutputSchema:
+    """Dimensions, dtype and attributes of one streaming output, in any format."""
+
     actual_shape: tuple[int, ...]
     tensor_shape: tuple[int | str, ...]
     coordinate_name: str | None
@@ -269,24 +321,32 @@ class NetCDFSchema:
     logical_actual_shape: tuple[int, ...]
     dimensions: tuple[tuple[str, int], ...]
     data_dimensions: tuple[str, ...]
-    create_options: Mapping[str, Any]
     axis_indices: tuple[tuple[str, tuple[int, ...]], ...] = ()
     # Further coordinates of a dimension: (dimension, variable, values).
     axis_coordinates: tuple[tuple[str, str, tuple[int, ...]], ...] = ()
+    units: str | None = None
+    time_aggregation: str | None = None
 
     @classmethod
     def compile(
         cls,
         metadata: Mapping[str, Any],
         *,
-        variable: str,
         ensemble_size: int,
-        netcdf_options: Mapping[str, Any],
         write_batch_size: int = 1,
         save_precision: torch.dtype | None = None,
+        native_bool: bool = False,
+        native_float16: bool = False,
     ) -> Self:
-        storage_dtype, logical_dtype = netcdf_dtype_encoding(
-            torch_to_numpy_dtype(saved_dtype(metadata["dtype"], save_precision))
+        """Compile the schema of one output; formats differ in native dtypes."""
+
+        storage_dtype, logical_dtype = logical_dtype_encoding(
+            torch_to_numpy_dtype(
+                saved_dtype(
+                    metadata["dtype"], save_precision, native_float16=native_float16
+                )
+            ),
+            native_bool=native_bool,
         )
         actual_shape = metadata["actual_shape"]
         tensor_shape = metadata["tensor_shape"]
@@ -302,7 +362,7 @@ class NetCDFSchema:
         dimensions: list[tuple[str, int]] = []
 
         def add_dimension(name: str, extent: int, *, axis: int) -> None:
-            """Append one deterministic NetCDF dimension with a unique name."""
+            """Append one deterministic dimension with a unique name."""
 
             base = sanitize_symbol(name) or f"dim_{axis}"
             candidate = base
@@ -355,12 +415,59 @@ class NetCDFSchema:
                         tuple(values),
                     )
                 )
+        return cls(
+            actual_shape=actual_shape,
+            tensor_shape=tensor_shape,
+            coordinate_name=coordinate_name,
+            dtype=storage_dtype.str.lstrip("<>|"),
+            logical_dtype=logical_dtype,
+            order=order,
+            write_batch_size=write_batch_size,
+            full_output=full_output,
+            batched=batched,
+            description=metadata.get("description", ""),
+            units=metadata.get("units"),
+            time_aggregation=metadata.get("time_aggregation"),
+            output_coordinate=metadata.get("output_coord"),
+            file_actual_shape=file_actual_shape,
+            logical_actual_shape=logical_actual_shape,
+            dimensions=tuple(dimensions),
+            data_dimensions=tuple(data_dimensions),
+            axis_indices=tuple(axis_indices),
+            axis_coordinates=tuple(axis_coordinates),
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class NetCDFSchema(OutputSchema):
+    """An output's schema with its planned ``createVariable`` options."""
+
+    create_options: Mapping[str, Any] = field(default_factory=dict)
+
+    @classmethod
+    def compile(
+        cls,
+        metadata: Mapping[str, Any],
+        *,
+        variable: str,
+        ensemble_size: int,
+        netcdf_options: Mapping[str, Any],
+        write_batch_size: int = 1,
+        save_precision: torch.dtype | None = None,
+    ) -> Self:
+        schema = OutputSchema.compile(
+            metadata,
+            ensemble_size=ensemble_size,
+            write_batch_size=write_batch_size,
+            save_precision=save_precision,
+        )
+        storage_dtype = np.dtype(schema.dtype)
         if netcdf_options.get("contiguous") is True:
             raise ValueError(
                 f"streaming NetCDF output {variable!r} has an unlimited time "
                 "dimension and cannot use contiguous=True"
             )
-        row_shape = tuple(extent for _name, extent in dimensions)
+        row_shape = tuple(extent for _name, extent in schema.dimensions)
         create_options = plan_streaming_netcdf_chunks(
             netcdf_options,
             dtype=storage_dtype,
@@ -370,14 +477,14 @@ class NetCDFSchema:
         create_options = prepare_netcdf_variable_options(
             create_options,
             dtype=storage_dtype,
-            dimensions=data_dimensions,
+            dimensions=schema.data_dimensions,
             name=variable,
-            logical_dtype=logical_dtype,
+            logical_dtype=schema.logical_dtype,
         )
         chunks = create_options.get("chunksizes")
         if chunks is not None:
             for axis, (chunk, (_name, extent)) in enumerate(
-                zip(chunks[1:], dimensions, strict=True),
+                zip(chunks[1:], schema.dimensions, strict=True),
                 start=1,
             ):
                 if extent > 0 and chunk > extent:
@@ -396,22 +503,6 @@ class NetCDFSchema:
                     f"{MIN_BLOSC_CHUNK_BYTES} bytes per chunk"
                 )
         return cls(
-            actual_shape=actual_shape,
-            tensor_shape=tensor_shape,
-            coordinate_name=coordinate_name,
-            dtype=storage_dtype.str.lstrip("<>|"),
-            logical_dtype=logical_dtype,
-            order=order,
-            write_batch_size=write_batch_size,
-            full_output=full_output,
-            batched=batched,
-            description=metadata.get("description", ""),
-            output_coordinate=metadata.get("output_coord"),
-            file_actual_shape=file_actual_shape,
-            logical_actual_shape=logical_actual_shape,
-            dimensions=tuple(dimensions),
-            data_dimensions=tuple(data_dimensions),
+            **{item.name: getattr(schema, item.name) for item in fields(schema)},
             create_options=MappingProxyType(create_options),
-            axis_indices=tuple(axis_indices),
-            axis_coordinates=tuple(axis_coordinates),
         )

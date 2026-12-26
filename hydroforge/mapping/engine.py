@@ -11,9 +11,7 @@ source regular grid and axis-aligned rectangular target cells as CSR rows for
 :mod:`hydroforge.mapping.build`.  On geographic grids the per-cell weight is
 the true spherical overlap area
 (``R^2 * dlon_rad * (sin(lat_hi) - sin(lat_lo))``), so the area weighting is
-latitude-correct without any external dependency.  High-resolution pixel
-aggregation (e.g. MERIT ``catmxy``) is assembled from COO triplets by
-:func:`_hires_coo`.
+latitude-correct without any external dependency.
 """
 
 from __future__ import annotations
@@ -398,18 +396,3 @@ def _raise_hires_oob_hint(exc: ValueError, *, allow_oob_zero: bool) -> None:
             f"{exc}; set allow_oob_zero=True to ignore out-of-bounds "
             "hires pixels as zero contribution"
         ) from exc
-
-
-def _hires_coo(
-    catchment_idx: np.ndarray,
-    source_idx: np.ndarray,
-    pixel_area: np.ndarray,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    valid = (catchment_idx != -1) & (source_idx != -1)
-    rows = catchment_idx[valid].astype(np.int64, copy=False)
-    cols = source_idx[valid]
-    # Keep source areas in float64 until duplicate COO entries have been
-    # coalesced into CSR.  Casting each pixel before that reduction loses
-    # measurable area when hundreds of hires pixels map to one source cell.
-    data = pixel_area[valid]
-    return rows, cols, data

@@ -381,8 +381,9 @@ class KernelSpec(HydroForgeModel):
     farthest row it reads (an integer, or the name of an integer scalar
     parameter). The kernel reads those ghost rows from the buffers like
     any other row; the framework records exchanges before it so they are
-    current (:mod:`hydroforge.execution.halo_schedule`). It adds no
-    parameter.
+    current (:mod:`hydroforge.execution.halo_schedule`). They are current
+    for these readers only: a reduction or an expression over a field covers
+    the owned rows. It adds no parameter.
 
     ``contributes`` declares the buffers the kernel adds contributions to,
     on any stored row: what it adds to a ghost row belongs to that row's

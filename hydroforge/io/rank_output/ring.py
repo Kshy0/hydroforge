@@ -67,11 +67,12 @@ def plan_output_batches(
     *,
     max_pending_steps: int,
     background_writes: bool = True,
+    max_batch: int = MAX_BATCH,
 ) -> dict[str, tuple[int, int]]:
     """Return each output's ``(depth, batch)`` for :data:`RING_BYTES`.
 
     ``step_bytes`` is the bytes one step adds to an output (all components).
-    A batch is ``min(MAX_BATCH, max_pending_steps)`` rows, halved for
+    A batch is ``min(max_batch, max_pending_steps)`` rows, halved for
     background writes so at least two slots overlap filling and appending,
     and ``depth * batch`` never exceeds ``max_pending_steps``, so up to that
     many steps wait for their append while the model runs ahead.  Over the
@@ -85,7 +86,7 @@ def plan_output_batches(
     plans = {}
     pending_rows = max_pending_steps // 2 if background_writes else max_pending_steps
     for name, size in step_bytes.items():
-        batch = min(MAX_BATCH, pending_rows, RING_BYTES // max(1, 2 * size))
+        batch = min(max_batch, pending_rows, RING_BYTES // max(1, 2 * size))
         batch = max(1, batch)
         depth = max(1, max_pending_steps // batch) if background_writes else 1
         plans[name] = [depth, batch]

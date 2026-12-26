@@ -15,10 +15,12 @@ rows of the owned ones hold their owners' values: mirrored here, and nothing
 recorded since wrote it) or *dirty* (anything else, the state at the start
 of a recording):
 
-- a kernel declaring ``halo={"h": r}`` gets a mirror of ``h`` recorded
-  before it unless ``h`` is current within the rows ``r`` reaches (a mirror
-  carries the ghost rows within its reader's distance; fields one call
-  needs are mirrored together);
+- a kernel declaring ``halo={"h": r}`` finds ``h`` mirrored before it unless
+  ``h`` is current within the rows ``r`` reaches (a mirror carries the ghost
+  rows within its reader's distance). An exchange costs far more than one
+  more field in it, so ``h`` joins the latest mirror recorded since ``h`` was
+  last written that has room; otherwise what the call needs is mirrored
+  together before it;
 - a kernel declaring ``contributes=("s",)`` adds to rows of ``s`` other
   ranks own (its ghost rows): before anything but a contributor reads or
   writes ``s``, the contributions are summed into their owners (an
@@ -30,11 +32,14 @@ of a recording):
 
 A loop body (fixed or adaptive physics) runs after itself. A field a
 declared reader finds before anything in the loop wrote it is assumed
-current at the body's entry: the loop mirrors it once before its first
-iteration (:class:`LoopHalo`), and the body mirrors it at its end when it
-left it dirty, so iterations exchange it once, not before every reader.
-Ghost rows of what the body contributes to are likewise assumed zero at its
-entry (the loop zeroes them before it runs) and left so.
+current at the body's entry. When the body leaves it current the loop
+mirrors it once, before its first iteration (:class:`LoopHalo`). When the
+body leaves it dirty, a mirror the body records before that reader carries
+it, or one put there: once per iteration either way, and nothing before the
+loop. (Ghost rows are current for declared readers only: anything else, a
+reduction or an expression over a field, covers the owned rows.) Ghost rows
+of what the body contributes to are likewise assumed zero at its entry (the
+loop zeroes them before it runs) and left so.
 
 Every decision depends on declarations, recorded write sets and the plan
 (the same on every rank), never on data, so ranks record the same
@@ -44,36 +49,44 @@ exchanges in the same order.
 from __future__ import annotations
 
 import weakref
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
 from typing import Any
 
 import torch
 
-Storage = tuple[torch.device, int]
+from hydroforge.execution.binding import (
+    Storage,
+    halo_contributions,
+    halo_reads,
+    storage_of,
+)
+from hydroforge.parallel.halo import FieldLayout, covers, deeper
 
 
-def _storage(tensor: torch.Tensor) -> Storage:
-    # The storage itself, not its address: empty storages all sit at 0.
-    return tensor.device, tensor.untyped_storage()._cdata
+def _deepened(layout: FieldLayout, other: FieldLayout) -> FieldLayout:
+    """One field's layout carrying the ghost rows of both."""
+
+    return replace(layout, depth=deeper(layout.depth, other.depth))
 
 
 @dataclass
 class _Entry:
+    """A field whose ghost rows are current within ``layout``'s depth since
+    ``index`` operators were recorded."""
+
     tensor: torch.Tensor
-    index: int  # operators recorded when the state was set
-    entry: bool = False  # assumed at loop entry: nothing in the body wrote it
-    depth: int = 0  # ghost rows current within it; 0 all
-    checked: int = -1  # operators already found not to write it (-1: index)
-
-    def __post_init__(self) -> None:
-        if self.checked < 0:
-            self.checked = self.index
+    layout: FieldLayout
+    index: int
 
 
-def _at_depth(layout: Any, depth: int) -> Any:
-    """``layout`` carrying the ghost rows within ``depth`` (0: every one)."""
+@dataclass(eq=False)
+class _Mirror:
+    """A mirror of this program: its place among the recorded operators and
+    its fields."""
 
-    return replace(layout, depth=depth) if depth else layout
+    index: int
+    fields: dict[int, tuple[torch.Tensor, FieldLayout]]
 
 
 @dataclass(eq=False)
@@ -96,6 +109,10 @@ class HaloSchedule:
         # without waiting for cyclic garbage collection.
         self.recorder = weakref.proxy(recorder)
         self.entries: dict[int, _Entry] = {}
+        self.mirrors: list[_Mirror] = []
+        # Whether this recording exchanges: the same on every rank, also on
+        # one without messages, which records no operator for it.
+        self.exchanges = False
         self.busy = False
         # A loop body: fields first met by a declared reader are assumed
         # current at entry (the module documentation); ``clobbered`` holds
@@ -105,18 +122,22 @@ class HaloSchedule:
             "adaptive physics",
         )
         self.clobbered: frozenset[Storage] = frozenset()
-        self.assumed: dict[int, torch.Tensor] = {}
-        # The depth every reader of an assumed field needs at entry.
-        self.assumed_depth: dict[int, int] = {}
+        # Their entries: the depth every reader needs before the first write,
+        # and where the first reader was recorded.
+        self.assumed: dict[int, _Entry] = {}
         # Ghost rows of fields exchanged or contributed to here (by storage);
         # the storages kernels contribute to; in a loop body, those whose
         # ghost rows are assumed zero at entry.
         self.ghosts: dict[Storage, _Ghosts] = {}
         self.contributed: set[Storage] = set()
         self.zeroed: dict[Storage, torch.Tensor] = {}
-        # Storages the first ``written_count`` recorded operators write.
-        self.written: set[Storage] = set()
-        self.written_count = 0
+        # The last of the first ``scanned`` recorded operators writing each
+        # storage. Mirrors do not count: they only make ghost rows current.
+        self.written: dict[Storage, int] = {}
+        self.scanned = 0
+        # Those an operator other than a kernel wrote, maybe in ghost rows
+        # too (kernels write owned rows, and contributions).
+        self.unknown: set[Storage] = set()
 
     # ------------------------------------------------------------------ #
     @property
@@ -128,47 +149,50 @@ class HaloSchedule:
         return getattr(self.runtime, "halo", None)
 
     def _entry(self, tensor: torch.Tensor) -> _Entry | None:
-        """The live entry of ``tensor``: none once a later operator wrote
-        its storage (then it is dirty)."""
+        """The entry of ``tensor``: none once a later operator wrote its
+        storage (then it is dirty)."""
 
         entry = self.entries.get(id(tensor))
         if entry is None or entry.tensor is not tensor:
             return None
-        # Operators are only appended: each is checked once per entry.
-        operators = self.recorder.operators
-        storage = _storage(tensor)
-        for operator in operators[entry.checked :]:
-            for written in getattr(operator, "writes", ()):
-                if isinstance(written, torch.Tensor) and _storage(written) == storage:
-                    del self.entries[id(tensor)]
-                    return None
-        entry.checked = len(operators)
+        if self._last_write(tensor) >= entry.index:
+            del self.entries[id(tensor)]
+            return None
         return entry
 
-    def _written(self) -> set[Storage]:
-        """The storages recorded operators write, extended incrementally."""
+    def _last_write(self, tensor: torch.Tensor) -> int:
+        """The last recorded operator writing the storage of ``tensor`` (-1:
+        none)."""
 
+        self._scan()
+        return self.written.get(storage_of(tensor), -1)
+
+    def _scan(self) -> None:
         operators = self.recorder.operators
-        self.written.update(written_storages(operators[self.written_count :]))
-        self.written_count = len(operators)
-        return self.written
+        for index in range(self.scanned, len(operators)):
+            storages = written_storages(operators[index : index + 1])
+            self.written.update(dict.fromkeys(storages, index))
+            if getattr(operators[index], "call", None) is None:
+                self.unknown |= storages
+        self.scanned = len(operators)
 
-    def _set(self, tensor: torch.Tensor, entry: bool = False, depth: int = 0) -> None:
-        self.entries[id(tensor)] = _Entry(
-            tensor, len(self.recorder.operators), entry, depth
-        )
+    def _set(self, tensor: torch.Tensor, layout: FieldLayout) -> _Entry:
+        entry = _Entry(tensor, layout, len(self.recorder.operators))
+        self.entries[id(tensor)] = entry
+        return entry
 
-    def _assume(self, tensor: torch.Tensor, depth: int) -> _Entry | None:
+    def _assume(self, tensor: torch.Tensor, layout: FieldLayout) -> _Entry | None:
         """In a loop body, a field nothing in the loop wrote yet is current
-        at entry within ``depth``."""
+        at entry within the depth of ``layout``."""
 
-        storage = _storage(tensor)
-        if not self.carried or storage in self.clobbered or storage in self._written():
+        if (
+            not self.carried
+            or storage_of(tensor) in self.clobbered
+            or self._last_write(tensor) >= 0
+        ):
             return None
-        self.assumed[id(tensor)] = tensor
-        self.assumed_depth[id(tensor)] = depth
-        self._set(tensor, entry=True, depth=depth)
-        return self.entries[id(tensor)]
+        entry = self.assumed[id(tensor)] = self._set(tensor, layout)
+        return entry
 
     @property
     def entry(self) -> LoopHalo:
@@ -178,14 +202,14 @@ class HaloSchedule:
         if self.halo is None:
             return LoopHalo()
         return LoopHalo(
-            tuple(self.assumed.values()),
-            tuple(self.assumed_depth.get(key, 0) for key in self.assumed),
-            zero=tuple(self.zeroed.values()),
+            [(entry.tensor, entry.layout) for entry in self.assumed.values()],
+            tuple(self.zeroed.values()),
         )
 
     def _record(self, function, *args, **kwargs) -> None:
         """Record framework exchanges without scheduling them again."""
 
+        self.exchanges = self.exchanges or any(self.halo.plan.neighbours)
         self.busy, busy = True, self.busy
         try:
             function(*args, **kwargs)
@@ -193,30 +217,84 @@ class HaloSchedule:
             self.busy = busy
 
     # ------------------------------------------------------------------ #
-    def mirror(
-        self, fields: tuple[torch.Tensor, ...], depths: tuple[int, ...] = ()
-    ) -> None:
-        """Record a mirror of ``fields`` (any state) within ``depths``
-        (default every ghost row) and make them current."""
+    def mirror(self, needed: Sequence[tuple[torch.Tensor, FieldLayout]]) -> None:
+        """Make fields current within the depths of their layouts: in the
+        latest mirror recorded since they were last written, or a new one."""
 
-        if not fields:
-            return
-        from hydroforge.parallel.halo import MAX_FIELDS
-
-        depths = depths or (0,) * len(fields)
-        runtime = self.runtime
-        layouts = [
-            _at_depth(runtime.halo_layout(t), d)
-            for t, d in zip(fields, depths, strict=True)
-        ]
-        for start in range(0, len(fields), MAX_FIELDS):
-            stop = start + MAX_FIELDS
-            self._record(
-                self.halo.exchange, fields[start:stop], layouts[start:stop], "mirror"
-            )
-        for tensor, depth in zip(fields, depths, strict=True):
-            self._set(tensor, depth=depth)
+        left = self._join(
+            needed, lambda mirror, tensor: mirror.index > self._last_write(tensor)
+        )
+        self._mirror_at(None, left)
+        for tensor, layout in needed:
+            self._set(tensor, layout)
             self._ghost(tensor, "copied")
+
+    def _join(
+        self,
+        needed: Sequence[tuple[torch.Tensor, FieldLayout]],
+        serves: Callable[[_Mirror, torch.Tensor], bool],
+    ) -> list[tuple[torch.Tensor, FieldLayout]]:
+        """Add each field to a recorded mirror that ``serves`` it and has
+        room; returns those without one."""
+
+        left = []
+        grown: dict[_Mirror, dict] = {}
+        for tensor, layout in needed:
+            # A mirror holding the field already (less deep), then the latest.
+            for mirror in sorted(
+                reversed(self.mirrors), key=lambda m: id(tensor) not in m.fields
+            ):
+                if not serves(mirror, tensor):
+                    continue
+                fields = dict(grown.get(mirror, mirror.fields))
+                held = fields.get(id(tensor))
+                fields[id(tensor)] = (
+                    tensor,
+                    layout if held is None else _deepened(layout, held[1]),
+                )
+                if self.halo.fits(*zip(*fields.values())):
+                    grown[mirror] = fields
+                    break
+            else:
+                left.append((tensor, layout))
+        for mirror, fields in grown.items():
+            mirror.fields = fields
+            operator = self._exchange(fields)
+            if operator is not None:
+                self.recorder.operators[mirror.index] = operator
+        return left
+
+    def _mirror_at(
+        self, index: int | None, needed: Sequence[tuple[torch.Tensor, FieldLayout]]
+    ) -> None:
+        """New mirrors of ``needed`` in front of operator ``index`` (``None``:
+        after every one recorded)."""
+
+        if not needed:
+            return
+        operators = self.recorder.operators
+        for tensors, layouts in self.halo.batches(*zip(*needed)):
+            mirror = _Mirror(
+                len(operators) if index is None else index,
+                {id(t): (t, layout) for t, layout in zip(tensors, layouts)},
+            )
+            operator = self._exchange(mirror.fields)
+            if operator is not None:
+                operators.insert(mirror.index, operator)
+                self.scanned += 1
+            self.mirrors.append(mirror)
+
+    def _exchange(
+        self, fields: dict[int, tuple[torch.Tensor, FieldLayout]]
+    ) -> Any | None:
+        """One mirror of ``fields`` as an operator for the caller to place:
+        calls compile after the recording, so their order may still change
+        (``None``: this rank exchanges nothing)."""
+
+        self._scan()
+        operators = self.recorder.operators
+        self._record(self.halo.exchange, *zip(*fields.values()), "mirror")
+        return operators.pop() if len(operators) > self.scanned else None
 
     def before_operator(self, accessed: Any) -> None:
         """An operator other than a kernel is about to read or write
@@ -228,7 +306,7 @@ class HaloSchedule:
         tensors = [t for t in accessed if isinstance(t, torch.Tensor)]
         self._reduce([t for t in tensors if self._state(t) == "partial"])
         for tensor in tensors:
-            if _storage(tensor) in self.contributed:
+            if storage_of(tensor) in self.contributed:
                 self._ghost(tensor, "copied")
 
     def settle(self) -> None:
@@ -258,14 +336,14 @@ class HaloSchedule:
             ):
                 if not isinstance(tensor, torch.Tensor):
                     continue
-                storage = _storage(tensor)
+                storage = storage_of(tensor)
                 if storage in self.contributed and storage not in nested.ghosts:
                     self._ghost(tensor, "copied")
 
     # ------------------------------------------------------------------ #
     # Contributions (KernelSpec.contributes)
     def _ghost(self, tensor: torch.Tensor, state: str) -> None:
-        storage = _storage(tensor)
+        storage = storage_of(tensor)
         previous = self.ghosts.get(storage)
         # Readers may pass views. Retain the field with its complete halo
         # layout, rather than replacing it with a slice of the storage.
@@ -278,16 +356,13 @@ class HaloSchedule:
         touched its ghost rows yet). States are per storage: a view mirrored
         or assumed current at entry gives its field's ghost rows copies."""
 
-        storage = _storage(tensor)
+        storage = storage_of(tensor)
         found = self.ghosts.get(storage)
         if found is not None:
             return found.state
-        if any(
-            _storage(t) == storage
-            for t in (
-                *self.assumed.values(),
-                *(e.tensor for e in self.entries.values()),
-            )
+        self._scan()
+        if storage in self.unknown or any(
+            storage_of(entry.tensor) == storage for entry in self.assumed.values()
         ):
             return "copied"
         return "entry"
@@ -296,62 +371,45 @@ class HaloSchedule:
         self, fields: list[torch.Tensor], clears: list[torch.Tensor] = ()
     ) -> None:
         """Sum the contributions to ``fields`` into their owners (zeroing
-        their ghost rows), and zero the ghost rows of ``clears``: each sum
-        zeroes one more field's, a field read since its ghost rows took
-        copies when none is asked for (they are spent: the next
+        their ghost rows), and zero the ghost rows of ``clears``: the sum
+        zeroes one of them on the way or, when none is asked for, those of a
+        field read since they took copies (they are spent: the next
         contribution would zero them)."""
-
-        from hydroforge.parallel.halo import MAX_FIELDS
 
         # An operator may name a storage more than once (or through a view).
         # Exchanging aliases together races reads against ghost zeroing.
-        storages = dict.fromkeys(_storage(t) for t in fields)
+        storages = dict.fromkeys(storage_of(t) for t in fields)
         fields = [self.ghosts[storage].tensor for storage in storages]
         clears = list(
-            {_storage(t): t for t in clears if _storage(t) not in storages}.values()
+            {storage_of(t): t for t in clears if storage_of(t) not in storages}.values()
         )
-        runtime = self.runtime
-        for start in range(0, len(fields), MAX_FIELDS):
-            chunk = tuple(fields[start : start + MAX_FIELDS])
-            taken = {_storage(t) for t in chunk}
-            clear = None
-            for index, candidate in enumerate(clears):
-                if _storage(candidate) not in taken:
-                    clear = clears.pop(index)
-                    break
-            if clear is None:
-                clear = next(
-                    (
-                        g.tensor
-                        for storage, g in self.ghosts.items()
-                        if g.state == "copied"
-                        and g.read
-                        and storage in self.contributed
-                        and storage not in taken
-                    ),
-                    None,
-                )
-            self._record(
-                self.halo.exchange,
-                chunk,
-                [runtime.halo_layout(t) for t in chunk],
-                "accumulate",
-                clear,
-                None if clear is None else runtime.halo_layout(clear),
+        if fields:
+            spent = (
+                g.tensor
+                for storage, g in self.ghosts.items()
+                if g.state == "copied"
+                and g.read
+                and storage in self.contributed
+                and storage not in storages
             )
-            for tensor in (*chunk, *(() if clear is None else (clear,))):
-                self.entries.pop(id(tensor), None)
-                self._ghost(tensor, "zero")
+            self._accumulate(fields, clears.pop(0) if clears else next(spent, None))
         for tensor in clears:
             # An accumulate of no fields: it only zeroes the ghost rows.
-            self._record(
-                self.halo.exchange,
-                (),
-                [],
-                "accumulate",
-                tensor,
-                runtime.halo_layout(tensor),
-            )
+            self._accumulate([], tensor)
+
+    def _accumulate(
+        self, fields: list[torch.Tensor], clear: torch.Tensor | None
+    ) -> None:
+        layout = self.runtime.halo_layout
+        self._record(
+            self.halo.exchange,
+            fields,
+            [layout(tensor) for tensor in fields],
+            "accumulate",
+            clear,
+            None if clear is None else layout(clear),
+        )
+        for tensor in (*fields, *(() if clear is None else (clear,))):
             self.entries.pop(id(tensor), None)
             self._ghost(tensor, "zero")
 
@@ -362,19 +420,21 @@ class HaloSchedule:
         body, nothing at entry: the loop zeroes them before it runs). The
         returned callable notes the call once it is recorded."""
 
-        from hydroforge.execution.binding import _contributions
         from hydroforge.execution.operators import buffer_access_semantics
 
         if self.busy or self.halo is None or not (spec.contributes or self.ghosts):
             return None
         bound = self._bound(registry, arguments)
         contributes = {
-            _storage(tensor): tensor for tensor in _contributions(spec, bound)
+            storage_of(tensor): tensor for tensor in halo_contributions(spec, bound)
         }
         accessed, read = [], []
         for name, access in spec.buffers.items():
             tensor = bound.get(name)
-            if not isinstance(tensor, torch.Tensor) or _storage(tensor) in contributes:
+            if (
+                not isinstance(tensor, torch.Tensor)
+                or storage_of(tensor) in contributes
+            ):
                 continue
             accessed.append(tensor)
             if buffer_access_semantics(access).reads:
@@ -392,7 +452,7 @@ class HaloSchedule:
 
         def recorded() -> None:
             for tensor in read:
-                found = self.ghosts.get(_storage(tensor))
+                found = self.ghosts.get(storage_of(tensor))
                 if found is not None and found.state == "copied":
                     found.read = True
             for tensor in contributes.values():
@@ -416,56 +476,26 @@ class HaloSchedule:
         """Before a call of a kernel declaring ``halo``: record a mirror of
         each declared field not current within the rows the kernel reads."""
 
-        from hydroforge.parallel.halo import covers, deeper, read_depth
-
-        runtime, halo = self.runtime, self.halo
-        if halo is None:
+        if self.halo is None:
             return
-        bound = self._bound(registry, arguments)
-        stale: dict[int, tuple[torch.Tensor, int]] = {}
-        for name, distance in spec.halo.items():
-            tensor = bound[name]
-            if tensor is None:
-                continue
-            if isinstance(distance, str):
-                distance = bound[distance]
-                if distance < 1:
-                    raise ValueError(f"{spec.name}: halo distance must be positive")
-            limit = runtime.halo_depth(runtime.halo_layout(tensor))
-            if limit and distance > limit:
-                raise ValueError(
-                    f"{spec.name} reads {name} {distance} rows away; the "
-                    f"slab holds {limit} ghost rows"
-                )
-            need = read_depth(distance, limit)
-            entry = self._entry(tensor) or self._assume(tensor, need)
-            if entry is not None and not covers(entry.depth, need):
-                if entry.entry:
-                    # Read farther than assumed: the loop provides it deeper
-                    # at entry (its mirrors before the first iteration and
-                    # at the body's end).
-                    entry.depth = deeper(entry.depth, need)
-                    key = id(tensor)
-                    self.assumed_depth[key] = deeper(self.assumed_depth[key], need)
-                else:
-                    entry = None
-            if entry is None:
-                key = id(tensor)
-                stale[key] = (
-                    tensor,
-                    deeper(stale[key][1], need) if key in stale else need,
-                )
-        self.mirror(
-            tuple(t for t, _ in stale.values()), tuple(d for _, d in stale.values())
-        )
+        needed = []
+        for tensor, layout in halo_reads(
+            self.runtime, spec, self._bound(registry, arguments)
+        ):
+            entry = self._entry(tensor) or self._assume(tensor, layout)
+            if entry is not None and entry is self.assumed.get(id(tensor)):
+                # Assumed as deep as every reader needs.
+                entry.layout = _deepened(entry.layout, layout)
+            elif entry is None or not covers(entry.layout.depth, layout.depth):
+                needed.append((tensor, layout))
+        self.mirror(needed)
 
     # ------------------------------------------------------------------ #
     def finish(self) -> None:
         """The recording ends: contributions are summed, ghost rows a loop
         body assumed zero at entry are zero again, and fields it assumed
-        current at entry are current again."""
-
-        from hydroforge.parallel.halo import covers
+        current at entry but leaves dirty are mirrored before their first
+        reader instead."""
 
         if self.halo is None:
             return
@@ -477,22 +507,31 @@ class HaloSchedule:
                 if self.ghosts[storage].state == "copied"
             ],
         )
-        dirty = {}
-        for key, tensor in self.assumed.items():
-            need = self.assumed_depth[key]
-            live = self._entry(tensor)
-            if live is None or not (live.entry or covers(live.depth, need)):
-                dirty[key] = (tensor, need)
-        self.mirror(
-            tuple(t for t, _ in dirty.values()), tuple(d for _, d in dirty.values())
+        dirty = []
+        for entry in self.assumed.values():
+            live = self._entry(entry.tensor)
+            if live is not entry and (
+                live is None or not covers(live.layout.depth, entry.layout.depth)
+            ):
+                dirty.append(entry)
+        # Nothing wrote them before that reader, so any mirror up to there
+        # finds their owners' values.
+        first = {id(entry.tensor): entry.index for entry in dirty}
+        for key in first:
+            del self.assumed[key]
+        left = self._join(
+            [(entry.tensor, entry.layout) for entry in dirty],
+            lambda mirror, tensor: mirror.index <= first[id(tensor)],
         )
+        if left:
+            self._mirror_at(min(first[id(tensor)] for tensor, _ in left), left)
 
 
 def written_storages(operators: Any) -> frozenset[Storage]:
     """The storages ``operators`` write."""
 
     return frozenset(
-        _storage(written)
+        storage_of(written)
         for operator in operators
         for written in getattr(operator, "writes", ())
         if isinstance(written, torch.Tensor)
@@ -502,60 +541,41 @@ def written_storages(operators: Any) -> frozenset[Storage]:
 class LoopHalo:
     """What a loop does before each run (outside any recording): it zeroes
     the ghost rows of the fields its body contributes to (``zero``) and
-    mirrors the fields its body assumes current, within ``depths`` (default
-    every ghost row). Launches are bound and compiled once: an eager
+    mirrors the fields its body assumes current (``mirrors``, with the layout
+    whose depth it reads). Launches are bound and compiled once: an eager
     exchange would bind its call again on every run, host work each step
     would then wait for."""
 
     def __init__(
         self,
-        fields: tuple[torch.Tensor, ...] = (),
-        depths: tuple[int, ...] = (),
-        *,
-        zero: tuple[torch.Tensor, ...] = (),
+        mirrors: Sequence[tuple[torch.Tensor, FieldLayout]] = (),
+        zero: Sequence[torch.Tensor] = (),
     ) -> None:
-        self.fields = fields
-        self.depths = depths or (0,) * len(fields)
-        self.zero = zero
+        self.mirrors = tuple(mirrors)
+        self.zero = tuple(zero)
         self.launches: tuple[Any, ...] | None = None
 
     def enter(self, execution: Any) -> None:
-        if not (self.fields or self.zero):
+        if not (self.mirrors or self.zero):
             return
         if self.launches is None:
             self.launches = tuple(
                 execution.kernel_binding.bind(
                     execution.runtime.halo.registry, arguments
                 ).compile()
-                for arguments in self._arguments(execution)
+                for arguments in self._calls(execution.runtime)
             )
         for launch in self.launches:
             launch()
 
-    def _arguments(self, execution: Any) -> list[dict]:
-        from hydroforge.parallel.halo import MAX_FIELDS
-
-        runtime = execution.runtime
+    def _calls(self, runtime: Any) -> list[dict[str, Any]]:
         halo = runtime.halo
-        found = [
-            halo.exchange_arguments(
-                (), [], "accumulate", tensor, runtime.halo_layout(tensor)
-            )
-            for tensor in self.zero
-        ]
-        for start in range(0, len(self.fields), MAX_FIELDS):
-            chunk = self.fields[start : start + MAX_FIELDS]
-            found.append(
-                halo.exchange_arguments(
-                    chunk,
-                    [
-                        _at_depth(runtime.halo_layout(t), d)
-                        for t, d in zip(chunk, self.depths[start : start + MAX_FIELDS])
-                    ],
-                    "mirror",
-                )
-            )
-        return [arguments for arguments in found if arguments is not None]
+        calls = []
+        for tensor in self.zero:
+            layout = runtime.halo_layout(tensor)
+            calls += halo.calls((), (), "accumulate", tensor, layout)
+        fields = [tensor for tensor, _ in self.mirrors]
+        return calls + halo.calls(fields, [at for _, at in self.mirrors], "mirror")
 
 
 __all__ = ["HaloSchedule", "LoopHalo", "written_storages"]

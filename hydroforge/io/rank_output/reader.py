@@ -12,7 +12,6 @@ import math
 from pathlib import Path
 from typing import Annotated, Any
 
-import netCDF4 as nc
 import numpy as np
 from pydantic import (
     BeforeValidator,
@@ -23,19 +22,30 @@ from pydantic import (
     validate_call,
 )
 
+from hydroforge.core.arrays import has_duplicates
 from hydroforge.core.time import DateLike, normalize_calendar_dates
 from hydroforge.core.validation import HydroForgeModel
-from hydroforge.io.files import SourceFiles
+from hydroforge.io.files import Sources, variable_container
 from hydroforge.io.netcdf.encoding import (
     decode_netcdf_logical_array,
     read_netcdf_values,
 )
 from hydroforge.io.netcdf.read import prefer_sparse_axis, read_variable
-from hydroforge.io.rank_output.catalog import RankCatalog, RankFiles, scan_rank_files
+from hydroforge.io.rank_output.catalog import (
+    RankCatalog,
+    RankFiles,
+    newest_rank_files,
+    scan_rank_files,
+)
+from hydroforge.io.rank_output.schema import (
+    FORMAT_STORAGES,
+    RANK_FILE_NAMES,
+    RankFormat,
+    RankStorage,
+)
+from hydroforge.io.time_encoding import date2num
 
-# Upper bound on persistent read handles, well below common descriptor limits.
-_MAX_READ_HANDLES = 256
-# Bound on one unfiltered NetCDF row block read before point selection.
+# Bound on one unfiltered row block read before point selection.
 _MAX_BLOCK_BYTES = 256 * 1024 * 1024
 
 
@@ -51,7 +61,7 @@ def _point_ids(value: Any) -> np.ndarray:
     if ids.dtype.kind == "u" and ids.size and int(ids.max()) > np.iinfo(np.int64).max:
         raise ValueError("point IDs exceed int64 range")
     ids = ids.astype(np.int64).ravel()
-    if np.unique(ids).size != ids.size:
+    if has_duplicates(ids):
         raise ValueError("duplicate points are not allowed")
     return ids
 
@@ -162,6 +172,11 @@ class MultiRankStatsReader(HydroForgeModel):
     closed interval selecting the reader's view of the common committed
     timeline.  The candidate file set and each file's identity are captured
     at construction; later reads reject files changed since.
+
+    ``format`` restricts the search to one backend: NetCDF files (per
+    variable as above, or ``output_rank{rank}[_{year}].nc`` bundles), Zarr
+    ``rank_{rank}[_{year}].zarr`` or BP5 ``output_rank{rank}[_{year}].bp``
+    stores.  ``"auto"`` reads the backend that wrote ``var_name`` last.
     """
 
     base_dir: Annotated[Path, Field(strict=False)]
@@ -171,8 +186,9 @@ class MultiRankStatsReader(HydroForgeModel):
     cache_enabled: bool = False
     split_by_year: bool = False
     row_chunk_size: Annotated[int, Field(ge=1)] | None = None
+    format: RankFormat = "auto"
 
-    _files: SourceFiles = PrivateAttr()
+    _files: Sources = PrivateAttr()
     _catalog: RankCatalog = PrivateAttr()
     _view: slice = PrivateAttr()
     _cache: dict[int, np.ndarray | None] | None = PrivateAttr(default=None)
@@ -209,25 +225,13 @@ class MultiRankStatsReader(HydroForgeModel):
         """Capture and validate the rank files once every field is valid."""
 
         try:
-            paths = tuple(
-                path.absolute()
-                for path in sorted(self.base_dir.glob(f"{self.var_name}_rank*.nc"))
-            )
-            if not paths:
-                raise FileNotFoundError(
-                    f"No files found in {self.base_dir} matching: "
-                    f"{self.var_name}_rank*.nc"
-                )
-            self._files = SourceFiles.capture(
-                paths,
-                label="Reader source file",
-                max_open=min(_MAX_READ_HANDLES, max(8, len(paths))),
-            )
+            storage, self._files = self._newest_files()
             self._catalog = scan_rank_files(
                 self._files,
                 self.var_name,
                 coord_name=self.coord_name,
                 split_by_year=self.split_by_year,
+                storage=storage,
             )
             self._view = self._time_view()
         except (
@@ -246,6 +250,30 @@ class MultiRankStatsReader(HydroForgeModel):
             ) from error
         return self
 
+    def _newest_files(self) -> tuple[RankStorage, Sources]:
+        """Capture the rank files of ``var_name`` in the storage written last."""
+
+        patterns = {}
+        for storage in FORMAT_STORAGES[self.format]:
+            stem, suffix = RANK_FILE_NAMES[storage]
+            patterns[storage] = f"{stem.format(var=self.var_name)}*{suffix}"
+        newest = newest_rank_files(
+            {
+                storage: [
+                    path.absolute() for path in sorted(self.base_dir.glob(pattern))
+                ]
+                for storage, pattern in patterns.items()
+            },
+            self.var_name,
+            label="Reader source file",
+        )
+        if newest is None:
+            raise FileNotFoundError(
+                f"No files found in {self.base_dir} matching: "
+                + ", ".join(patterns.values())
+            )
+        return newest
+
     def _time_view(self) -> slice:
         """Resolve ``time_range`` to rows of the catalog timeline."""
 
@@ -261,7 +289,7 @@ class MultiRankStatsReader(HydroForgeModel):
         )
         start, end = normalized["time_range start"], normalized["time_range end"]
         first, last = (
-            nc.date2num(value, catalog.time_units, catalog.calendar)
+            date2num(value, catalog.time_units, catalog.calendar)
             for value in (start, end)
         )
         values = catalog.time_values
@@ -393,7 +421,7 @@ class MultiRankStatsReader(HydroForgeModel):
         return out
 
     def close(self) -> None:
-        """Close this process's NetCDF handles; later reads reopen them."""
+        """Close this process's read handles; later reads reopen them."""
 
         self._files.close()
 
@@ -411,7 +439,7 @@ class MultiRankStatsReader(HydroForgeModel):
     def _columns(self, ids: np.ndarray) -> dict[int, tuple[np.ndarray, np.ndarray]]:
         """Map each ID to its rank and rank-local point, ordered by point."""
 
-        hits: list[tuple[int, int] | None] = [None] * ids.size
+        columns = {}
         remaining = np.arange(ids.size)
         for rank_index in range(len(self._catalog.ranks)):
             if remaining.size == 0:
@@ -424,23 +452,13 @@ class MultiRankStatsReader(HydroForgeModel):
             positions = np.searchsorted(values, wanted)
             matched = positions < values.size
             matched[matched] = values[positions[matched]] == wanted[matched]
-            for column, point in zip(
-                remaining[matched], order[positions[matched]], strict=True
-            ):
-                hits[column] = (rank_index, int(point))
+            if matched.any():
+                points = order[positions[matched]]
+                by_point = np.argsort(points, kind="stable")
+                columns[rank_index] = (remaining[matched][by_point], points[by_point])
             remaining = remaining[~matched]
         if remaining.size:
             raise ValueError("some points were not found in any rank")
-
-        pairs: dict[int, list[tuple[int, int]]] = {}
-        for column, (rank_index, point) in enumerate(hits):
-            pairs.setdefault(rank_index, []).append((column, point))
-        columns = {}
-        for rank_index, rank_pairs in pairs.items():
-            out_columns = np.array([column for column, _ in rank_pairs], dtype=np.int64)
-            points = np.array([point for _, point in rank_pairs], dtype=np.int64)
-            order = np.argsort(points, kind="stable")
-            columns[rank_index] = (out_columns[order], points[order])
         return columns
 
     def _point_index(self, rank_index: int) -> tuple[np.ndarray, np.ndarray] | None:
@@ -470,7 +488,8 @@ class MultiRankStatsReader(HydroForgeModel):
                 first, last = max(begin, file_start), min(end, file_stop)
                 if first >= last:
                     continue
-                with self._files.open_netcdf(path) as dataset:
+                with self._files.open_container(path) as root:
+                    dataset = variable_container(root, self.var_name)
                     variable = dataset.variables[self.var_name]
                     step = self.row_chunk_size or (last - first)
                     for row in range(first, last, step):
@@ -516,17 +535,18 @@ class MultiRankStatsReader(HydroForgeModel):
             first, last = max(begin, file_start), min(end, file_stop)
             if first >= last:
                 continue
-            with self._files.open_netcdf(path) as dataset:
+            with self._files.open_container(path) as root:
+                dataset = variable_container(root, self.var_name)
                 variable = dataset.variables[self.var_name]
                 point_axis = 1 if self._catalog.layout.member_count is None else 2
-                # A single contiguous column costs one NetCDF read even when
+                # A single contiguous column costs one read even when
                 # decompression touches full-width chunks; keep the other
                 # columns out of the materialized host array.
                 sparse = points.size == 1 or prefer_sparse_axis(
                     variable, point_axis, points
                 )
                 if self.row_chunk_size is None:
-                    # Bound the unfiltered NetCDF read even when the caller
+                    # Bound the unfiltered read even when the caller
                     # asks for one gauge column: the full saved-point row
                     # controls peak memory before selection.
                     row_bytes = max(

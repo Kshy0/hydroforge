@@ -320,12 +320,13 @@ def _along(vector: torch.Tensor, variable: ClockVariable, ndim: int) -> torch.Te
 class LocalFold:
     """Accumulators of a point clock's local windows (applied at commit).
 
-    Day partials in encoded float64 (Metal) are decoded once per date and
-    folded in float64 on the CPU, where their output buffers live.
+    Sums run in float64 on ``device``, where the output buffers live: the CPU
+    for a Metal model (Metal has no float64 tensors), which each date's day
+    partials then join.
 
     Records are written into the output buffers, which the sinks copy.  An
     inner window of one date reads its day partials as they are; a second
-    date widens a sum to the accumulator dtype.  Masks and divisors are
+    date widens a sum to float64.  Masks and divisors are
     per-offset tables (a single offset's has one entry): a divisor is NaN off
     the offsets a result keeps, so one division also masks.
     """
@@ -335,11 +336,11 @@ class LocalFold:
         variables: tuple[ClockVariable, ...],
         buffers: Mapping[str, torch.Tensor],
         *,
-        wide: bool,
+        device: torch.device,
     ) -> None:
         self.variables = variables
         self.buffers = buffers
-        self.wide = wide
+        self.device = device
         self._inner: dict[tuple[str, Reduction], torch.Tensor] = {}
         self._seen: dict[str, torch.Tensor] = {}
         self._outer: dict[str, dict[str, torch.Tensor]] = {}
@@ -351,24 +352,19 @@ class LocalFold:
         self._table_bytes = 0
         self.peak_table_bytes = 0
         self._constants: dict[tuple[Any, ...], torch.Tensor] = {}
-        self._decoded: frozenset[str] = frozenset(
-            variable.name
-            for variable in variables
-            if any(isinstance(ring, EmulatedTensor) for ring in variable.days.values())
-        )
         # Clock variables on one output coordinate share their class map.
-        indices: dict[tuple[int, torch.device], torch.Tensor] = {}
+        indices: dict[int, torch.Tensor] = {}
         for variable in variables:
-            device = self._device(variable)
             order = tuple(sorted(variable.classes))
-            key = (id(variable.classes), device)
+            key = id(variable.classes)
             index = indices.get(key)
             if index is None:
                 index = indices[key] = torch.zeros(
                     variable.rows, dtype=torch.int64, device=device
                 )
                 for position, seconds in enumerate(order):
-                    index.index_fill_(0, variable.classes[seconds].to(device), position)
+                    rows = variable.classes[seconds].to(device)
+                    index.index_fill_(0, rows, position)
             self._order[variable.name] = order
             self._class_of[variable.name] = index
 
@@ -386,21 +382,13 @@ class LocalFold:
             held.extend(state.values())
         return tuple(held)
 
-    def _device(self, variable: ClockVariable) -> torch.device:
-        if variable.name in self._decoded:
-            return torch.device("cpu")
-        return next(iter(variable.days.values())).device
-
     def _day(self, variable: ClockVariable, reduction: Reduction, slot: int):
         """One date's day partials of ``reduction``, as an ordinary tensor."""
 
         day = variable.days[reduction][slot]
         if isinstance(day, EmulatedTensor):
             return day.decode()
-        return day
-
-    def _accumulator(self, dtype: torch.dtype) -> torch.dtype:
-        return torch.float64 if self.wide or dtype == torch.float64 else dtype
+        return day.to(self.device)
 
     def _constant(self, value: Any, like: torch.Tensor) -> torch.Tensor:
         """A cached 0-d ``value`` of ``like``'s dtype and device."""
@@ -511,9 +499,8 @@ class LocalFold:
                         # One date's sum is exact in its own dtype.
                         acc = torch.where(where, day, 0.0)
                     else:
-                        kind = self._accumulator(day.dtype)
-                        if acc.dtype != kind:
-                            acc = acc.to(kind)
+                        if acc.dtype != torch.float64:
+                            acc = acc.to(torch.float64)
                         acc.add_(torch.where(where, day, 0.0))
                 elif acc is None:
                     acc = torch.where(where, day, math.nan)
@@ -548,10 +535,8 @@ class LocalFold:
         if acc is None:
             return out.fill_(float("nan"))
         if reduction is Reduction.MEAN:
-            # Exact seconds in the accumulator's dtype (float64 when wide or
-            # decoded): float32 holds whole seconds only up to 2**24.
-            kind = self._accumulator(acc.dtype)
-            divisor = self._divisor(variable, ok, weights, kind)
+            # Exact seconds: float32 holds whole ones only up to 2**24.
+            divisor = self._divisor(variable, ok, weights, torch.float64)
             return torch.div(acc, _along(divisor, variable, acc.dim()), out=out)
         mask = _along(self._rows(variable, ok), variable, acc.dim())
         if acc.dtype == out.dtype:
@@ -569,7 +554,7 @@ class LocalFold:
         """The open inner window's ``reduction``; NaN off ``ok``."""
 
         ring = variable.days[reduction]
-        out = torch.empty(ring.shape[1:], dtype=dtype, device=self._device(variable))
+        out = torch.empty(ring.shape[1:], dtype=dtype, device=self.device)
         return self._inner_into(variable, reduction, ok, weights, out)
 
     # Outer windows (compound statistics).
@@ -633,8 +618,7 @@ class LocalFold:
                 "index": torch.full(x.shape, -1, dtype=torch.int64, device=x.device),
             }
         if operation.outer in {Reduction.MEAN, Reduction.SUM}:
-            kind = self._accumulator(x.dtype)
-            return {"total": torch.zeros(x.shape, dtype=kind, device=x.device)}
+            return {"total": torch.zeros(x.shape, dtype=torch.float64, device=x.device)}
         return {
             "value": torch.full_like(x, nan),
             "seen": torch.zeros(x.shape, dtype=torch.bool, device=x.device),

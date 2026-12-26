@@ -176,6 +176,8 @@ def _point_ids(values: Any) -> tuple[int, ...]:
         raise ValueError("point clock ids must be one-dimensional")
     if array.size and array.dtype.kind not in "iu":
         raise TypeError("point clock ids must be integers")
+    if array.dtype.kind == "u" and array.size and array.max() > np.iinfo(np.int64).max:
+        raise ValueError("point clock ids must fit int64")
     return tuple(int(item) for item in array.astype(np.int64, copy=False))
 
 
@@ -204,11 +206,15 @@ def _point_offsets(values: Any) -> tuple[timedelta, ...]:
 
 
 def _microseconds(values: Any) -> Any:
-    """``values`` in microseconds; finer units must not be truncated."""
+    """``values`` in microseconds, neither truncated nor wrapped around."""
 
     micro = values.astype("timedelta64[us]")
-    if np.any(micro != values):
-        raise ValueError("point clock utc_offset must be a whole number of seconds")
+    # Comparing in the common unit would wrap the same way.
+    if np.any(micro.astype(values.dtype) != values):
+        raise ValueError(
+            "point clock utc_offset must be a whole number of seconds within "
+            "a day of UTC"
+        )
     return micro
 
 

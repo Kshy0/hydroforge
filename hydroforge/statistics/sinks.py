@@ -106,7 +106,10 @@ class MemorySink:
     storage before the next sample or any read, so a sample never waits for
     the device queue. A sample with a status ticket lands the same way, once
     the ticket verified: after failed kernels it, and every later sample,
-    is dropped and the failure raised (then on every later use).
+    is dropped and the failure raised (then on every later use). So is a
+    sample with values outside the range of a narrower result dtype; one
+    that needs neither a copy nor a ticket raises at once and is dropped
+    alone.
     """
 
     def __init__(
@@ -131,7 +134,8 @@ class MemorySink:
         self._timestamps: dict[str, list[Any]] = {name: [] for name in outputs}
         self._staging: dict[torch.dtype, torch.Tensor] = {}
         # (copy event or None, ((name, staged view), ...), {name: owned
-        # copy}, status ticket or None, dt) of the last sample not yet landed.
+        # copy}, status ticket or None, dt, narrowing flags, their staged host
+        # values or None) of the last sample not yet landed.
         self._staged: (
             tuple[
                 Any,
@@ -139,16 +143,19 @@ class MemorySink:
                 dict[str, torch.Tensor],
                 Any,
                 Any,
+                list[tuple[torch.Tensor, str, str]],
+                torch.Tensor | None,
             ]
             | None
         ) = None
         self._failure: BaseException | None = None
+        # Pinned host values of a sample's narrowing flags.
+        self._flag_row: torch.Tensor | None = None
 
     def append(
         self, dt: Any, values: Mapping[str, torch.Tensor], status: Any = None
     ) -> None:
-        if self._failure is not None:
-            raise self._failure
+        self._land()
         # One host check covers every narrowed output of the sample.
         flags: list[tuple[torch.Tensor, str, str]] = []
         converted = {}
@@ -167,8 +174,6 @@ class MemorySink:
                 if dtype.itemsize > source.dtype.itemsize
                 else checked_narrowing(source, dtype, name=name, flags=flags)
             )
-        raise_narrowing_failures(flags)
-        self._land()
         copies = {}
         # Values leaving their device move in one transfer per dtype: a
         # blocking copy per output would wait on the device once per output.
@@ -212,13 +217,24 @@ class MemorySink:
             moved = flat.to(device=self.device).split(sizes)
             for name, part, value in zip(names, parts, moved, strict=True):
                 copies[name] = value.view(part.shape)
+        observed = None
+        if flags and flags[0][0].is_cuda:
+            row = torch.stack([flag for flag, _name, _label in flags])
+            stream = torch.cuda.current_stream(row.device)
+            if self._flag_row is None or self._flag_row.numel() < row.numel():
+                self._flag_row = torch.empty(
+                    len(self._layouts), dtype=torch.bool, pin_memory=True
+                )
+            observed = self._flag_row[: row.numel()]
+            observed.copy_(row, non_blocking=True)
         event = None
-        if staged:
+        if stream is not None:
             event = torch.cuda.Event()
             event.record(stream)
-        if staged or status is not None:
-            self._staged = (event, tuple(staged), copies, status, dt)
+        if event is not None or status is not None:
+            self._staged = (event, tuple(staged), copies, status, dt, flags, observed)
         else:
+            raise_narrowing_failures(flags)
             self._keep(copies, dt)
 
     def _keep(self, copies: Mapping[str, torch.Tensor], dt: Any = None) -> None:
@@ -244,15 +260,22 @@ class MemorySink:
 
     def _land(self, *, report: bool = True) -> None:
         """Move the last sample into owned results once its copy completed
-        and its statuses verified; ``report`` raises a failure (found now or
-        earlier)."""
+        and its statuses and value ranges verified; ``report`` raises a
+        failure (found now or earlier)."""
 
         staged, self._staged = self._staged, None
         if staged is not None:
-            event, values, copies, status, dt = staged
+            event, values, copies, status, dt, flags, observed = staged
             if event is not None:
                 event.synchronize()
             failure = None if status is None else status.verify()
+            if failure is None:
+                try:
+                    raise_narrowing_failures(
+                        flags, None if observed is None else observed.tolist()
+                    )
+                except OverflowError as error:
+                    failure = error
             if failure is not None:
                 self._failure = failure
             else:
@@ -357,6 +380,11 @@ class MemorySink:
         del run_id
 
     def close(self) -> None:
-        # Failed kernels were reported where found, or by the model's check.
+        # Failed kernels were reported where found, or by the model's check;
+        # only this sink knows of the last sample's values out of range.
+        known = self._failure
         self._land(report=False)
         self._staging.clear()
+        self._flag_row = None
+        if known is None and isinstance(self._failure, OverflowError):
+            raise self._failure

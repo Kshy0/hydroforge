@@ -12,6 +12,7 @@ import inspect
 from collections.abc import Callable, Mapping
 from contextvars import copy_context
 from functools import partial
+from math import prod
 from typing import Any, ClassVar, Literal, Self
 
 import torch
@@ -449,6 +450,8 @@ class _TritonProgramImplementation(KernelImplementation):
 
     def _compile(self, call: KernelCall) -> Launch:
         arguments = dict(call.arguments)
+        extent = prod(arguments[key] for key in self.spec.size_keys)
+        TRITON.validate_extent(self.spec.name, extent, arguments["BLOCK_SIZE"])
         precision, names = self.precision, self.names
         proven = proven_triton_device(triton_call_device(arguments.values()))
         with proven.active():

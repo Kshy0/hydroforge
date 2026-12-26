@@ -68,7 +68,8 @@ auto* const retired_resources = new std::vector<std::shared_ptr<void>>();
 
 // Completion handlers only hand ownership back; Objective-C and Torch
 // releases run here, on a host thread calling into this extension: every
-// create, release, dispatch and replay drains what has completed.
+// create, release, dispatch and replay drains what has completed, and so does
+// a closing model after it waited for the stream.
 void drain_retired_resources() {
   std::vector<std::shared_ptr<void>> completed;
   {
@@ -679,6 +680,44 @@ void replay_icb(int64_t graph_id, uint64_t replays) {
   });
 }
 
+// Replay an ICB up to ``replays`` times, each over the execution range (an
+// int32 or uint32 (location, length) pair) that ``range`` holds when the
+// replay starts on the GPU; the ICB's own commands may write it, and length 0
+// skips a replay.  Every replay is its own compute pass: Metal orders passes
+// by the hazards of tracked resources, while a barrier inside a pass cannot
+// wait for the commands of an ICB.
+void replay_icb_range(int64_t graph_id, const torch::Tensor& range, uint64_t replays) {
+  drain_retired_resources();
+  TORCH_CHECK(replays > 0, "ICB replay count must be positive");
+  TORCH_CHECK(range.device().is_mps() && range.is_contiguous() &&
+                  range.numel() >= 2 && range.element_size() == 4,
+              "Metal ICB execution range must be a 32-bit MPS tensor of two elements");
+  id<MTLBuffer> buffer = at::native::mps::getMTLBufferStorage(range);
+  const NSUInteger offset = range.storage_offset() * range.element_size();
+  TORCH_CHECK(buffer.hazardTrackingMode == MTLHazardTrackingModeTracked,
+              "Metal ICB execution range must live in a hazard-tracked buffer");
+  std::shared_ptr<ICBGraph> graph;
+  {
+    std::lock_guard<std::mutex> guard(graph_mutex);
+    auto found = graphs.find(graph_id);
+    TORCH_CHECK(found != graphs.end(), "Invalid or released Metal ICB graph id: ", graph_id);
+    graph = found->second;
+  }
+  auto* stream = at::mps::getCurrentMPSStream();
+  graph->encoded_on.note(stream);
+  at::mps::dispatch_sync_with_rethrow(stream->queue(), ^{
+    for (uint64_t replay = 0; replay < replays; ++replay) {
+      stream->endKernelCoalescing();
+      id<MTLComputeCommandEncoder> encoder = stream->commandEncoder();
+      graph->grouped_resources.bind(encoder);
+      [encoder executeCommandsInBuffer:graph->commands
+                        indirectBuffer:buffer
+                  indirectBufferOffset:offset];
+    }
+    stream->endKernelCoalescing();
+  });
+}
+
 void release_icb(int64_t graph_id) {
   std::shared_ptr<ICBGraph> graph;
   {
@@ -706,5 +745,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, module) {
   module.def("create_icb", &create_icb);
   module.def("replay_icb", &replay_icb, pybind11::arg("graph_id"),
              pybind11::arg("replays") = 1);
+  module.def("replay_icb_range", &replay_icb_range);
   module.def("release_icb", &release_icb);
+  module.def("drain_retired_resources", &drain_retired_resources);
 }

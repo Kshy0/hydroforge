@@ -159,6 +159,7 @@ class _Toolkit:
             alias="LaunchKernel",
         )
         self._bind_driver("FuncSetAttribute", p, i, i)
+        self._bind_driver("FuncGetAttribute", ctypes.POINTER(i), i, p)
         self.param_info = None
         if not self.hip and hasattr(self.driver, "cuFuncGetParamInfo"):
             self._bind_driver(
@@ -852,6 +853,45 @@ def _function(binary: _Binary, kernel: str, device: int) -> ctypes.c_void_p:
         return function
 
 
+_LOCAL_SIZE_BYTES = 3
+_THREADS_PER_MULTIPROCESSOR = 2048
+_noted_stack: dict[int, int] = {}
+
+
+def _note_stack(name: str, function: ctypes.c_void_p, device: int) -> None:
+    """Warn when a kernel's stack takes a tenth or more of the device memory.
+
+    The driver sets local memory aside for every thread the device can hold,
+    sized by the largest stack launched so far, and keeps it. No allocator
+    reports it. Some architectures hold fewer threads, so this is a bound.
+    """
+
+    kit = toolkit()
+    if kit.hip:
+        return
+    stack = ctypes.c_int()
+    kit.check_driver(
+        kit.FuncGetAttribute(ctypes.byref(stack), _LOCAL_SIZE_BYTES, function),
+        f"querying the stack of {name}",
+    )
+    properties = torch.cuda.get_device_properties(device)
+    threads = properties.multi_processor_count * _THREADS_PER_MULTIPROCESSOR
+    reserved = stack.value * threads
+    if (
+        stack.value <= _noted_stack.get(device, 0)
+        or reserved < properties.total_memory / 10
+    ):
+        return
+    _noted_stack[device] = stack.value
+    _logger.warning(
+        "%s: %d bytes of stack per thread; the driver reserves up to %.1f GiB "
+        "of device memory for it; with_slots keeps large arrays off the stack",
+        name,
+        stack.value,
+        reserved / 2**30,
+    )
+
+
 def _compiled_parameters(
     binary: _Binary, kernel: str, function: ctypes.c_void_p
 ) -> tuple[tuple[int, int], ...] | None:
@@ -1078,6 +1118,7 @@ def prepare(
 
     def prepare_launch(step: CudaLaunch) -> _PreparedLaunch:
         function = _function(binary, step.kernel, device)
+        _note_stack(request.program.name, function, device)
         storage = [argument.storage() for argument in step.args]
         _validate_parameters(binary, function, step, storage)
         parameters = (ctypes.c_void_p * max(1, len(storage)))(
@@ -1198,6 +1239,75 @@ def prepare(
                 )
             if result:
                 check(result, "launching runtime-compiled kernel")
+
+    return launch
+
+
+def direct_launcher(
+    request: RtcRequest, kernel: str, block: int | tuple[int, ...]
+) -> Callable[..., None]:
+    """``launch(blocks, *arguments)`` of one kernel, with nothing bound ahead.
+
+    Tensors are passed by address (``None`` is a null pointer), ints as ``int`` and
+    floats as ``double``. The first launch on a device compiles the request; the first
+    with new argument types compares them with the kernel's parameters.
+    """
+
+    block = _dim3(block, "block")
+    # By the launch's device and argument types: the function they were checked for.
+    functions: dict[tuple, ctypes.c_void_p] = {}
+    kit = toolkit()
+    current_stream = torch._C._cuda_getCurrentRawStream
+    current_device = torch._C._cuda_getDevice
+
+    def first(signature: tuple, arguments: tuple, storage: list) -> ctypes.c_void_p:
+        device = signature[0]
+        binary = compile_request(request, device)
+        function = _function(binary, kernel, device)
+        _note_stack(request.program.name, function, device)
+        described = tuple(
+            KernelArgument(type(item), item.value, getattr(argument, "dtype", None))
+            for argument, item in zip(arguments, storage)
+        )
+        _validate_parameters(
+            binary, function, CudaLaunch(kernel, 1, block, described), storage
+        )
+        functions[signature] = function
+        return function
+
+    def launch(blocks: int, *arguments: torch.Tensor | int | float | None) -> None:
+        devices = {a.get_device() for a in arguments if isinstance(a, torch.Tensor)}
+        device = devices.pop() if len(devices) == 1 else -1
+        if device < 0:
+            raise ValueError(f"{kernel}: a launch takes CUDA tensors of one device")
+        if not 0 <= blocks < 2**31:
+            raise ValueError(f"{kernel}: cannot launch {blocks} blocks")
+        if current_device() != device:
+            with torch.cuda.device(device):
+                return launch(blocks, *arguments)
+        storage = [
+            ctypes.c_void_p(a.data_ptr())
+            if isinstance(a, torch.Tensor)
+            else ctypes.c_void_p()
+            if a is None
+            else ctypes.c_double(a)
+            if isinstance(a, float)
+            else ctypes.c_int(_checked_int(a, 32))
+            for a in arguments
+        ]
+        signature = (
+            device,
+            *(a.dtype if isinstance(a, torch.Tensor) else type(a) for a in arguments),
+        )
+        function = functions.get(signature) or first(signature, arguments, storage)
+        if not blocks:
+            return
+        parameters = (ctypes.c_void_p * len(storage))(*map(ctypes.addressof, storage))
+        result = kit.LaunchKernel(
+            function, blocks, 1, 1, *block, 0, current_stream(device), parameters, None
+        )
+        if result:
+            kit.check_driver(result, f"launching {kernel}")
 
     return launch
 
@@ -1432,6 +1542,10 @@ class ConditionalWhileGraph:
     def launch(self) -> None:
         """Launch the loop on the current stream of the graph's device."""
 
+        if torch._C._cuda_getDevice() != self._device:
+            # A default stream is the current context's.
+            with torch.cuda.device(self._device):
+                return self.launch()
         api = _graph_driver()
         stream = torch._C._cuda_getCurrentRawStream(self._device)
         result = api.launch(self._exec, stream)
@@ -1493,6 +1607,7 @@ __all__ = [
     "compile_request",
     "conditional_graphs",
     "ctype",
+    "direct_launcher",
     "float32",
     "float64",
     "int32",

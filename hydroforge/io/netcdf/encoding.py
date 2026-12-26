@@ -4,18 +4,31 @@
 # http://www.apache.org/licenses/LICENSE-2.0
 #
 
-"""Value encoding for stored outputs: logical dtypes and checked narrowing."""
+"""Value encoding for NetCDF stored outputs: logical dtypes and checked narrowing."""
+
+from __future__ import annotations
 
 from typing import Any
 
 import numpy as np
-import torch
+from netCDF4 import Variable
 
-LOGICAL_DTYPE_ATTR = "hydroforge_dtype"
-COMPLETE_DATA_ATTR = "hydroforge_complete_data"
-BOOL_LOGICAL_DTYPE = "bool"
-BOOL_NETCDF_STORAGE_DTYPE = np.dtype("u1")
-BOOL_NETCDF_READ_DTYPES = frozenset({np.dtype("i1"), np.dtype("u1")})
+from hydroforge.io.encoding import (
+    BOOL_LOGICAL_DTYPE,
+    COMPLETE_DATA_ATTR,
+    LOGICAL_DTYPE_ATTR,
+    decode_logical_array,
+    logical_dtype_encoding,
+    narrowing_flag,
+    raise_narrowing_failures,
+    saved_dtype,
+)
+from hydroforge.io.encoding import (
+    BOOL_READ_DTYPES as BOOL_NETCDF_READ_DTYPES,
+)
+from hydroforge.io.encoding import (
+    BOOL_STORAGE_DTYPE as BOOL_NETCDF_STORAGE_DTYPE,
+)
 
 
 def read_netcdf_values(variable: Any, selection: Any = Ellipsis) -> Any:
@@ -24,9 +37,12 @@ def read_netcdf_values(variable: Any, selection: Any = Ellipsis) -> Any:
     The marker declares every published element to be data; rank readers
     still restrict reads to committed rows. Unmarked external variables keep
     NetCDF's missing-value semantics. Automatic scale/offset decoding stays on.
+    The Zarr and BP5 read views already read marked data unmasked.
     """
 
-    if getattr(variable, COMPLETE_DATA_ATTR, None) == "true":
+    if getattr(variable, COMPLETE_DATA_ATTR, None) == "true" and isinstance(
+        variable, Variable
+    ):
         variable.set_auto_mask(False)
     return variable[selection]
 
@@ -34,10 +50,7 @@ def read_netcdf_values(variable: Any, selection: Any = Ellipsis) -> Any:
 def netcdf_dtype_encoding(dtype: Any) -> tuple[np.dtype, str | None]:
     """Return the physical NetCDF dtype and optional logical dtype marker."""
 
-    normalized = np.dtype(dtype)
-    if normalized == np.dtype(np.bool_):
-        return BOOL_NETCDF_STORAGE_DTYPE, BOOL_LOGICAL_DTYPE
-    return normalized, None
+    return logical_dtype_encoding(dtype, native_bool=False)
 
 
 def decode_netcdf_logical_array(
@@ -48,97 +61,25 @@ def decode_netcdf_logical_array(
 ) -> np.ndarray | Any:
     """Decode one explicitly marked logical array without implicit casting."""
 
-    if getattr(variable, LOGICAL_DTYPE_ATTR, None) != BOOL_LOGICAL_DTYPE:
-        return values
-    storage_dtype = np.dtype(variable.dtype)
-    if storage_dtype not in BOOL_NETCDF_READ_DTYPES:
-        raise TypeError(
-            f"boolean NetCDF variable {name!r} must use i1/u1 storage; "
-            f"got {storage_dtype}"
-        )
-    if np.ma.isMaskedArray(values) and np.any(np.ma.getmaskarray(values)):
-        raise ValueError(f"boolean NetCDF variable {name!r} contains missing values")
-    array = np.asarray(values)
-    if array.size and not np.isin(array, (0, 1)).all():
-        raise ValueError(
-            f"boolean NetCDF variable {name!r} contains values outside 0/1"
-        )
-    return array.astype(np.bool_, copy=False)
+    return decode_logical_array(
+        values,
+        logical_dtype=getattr(variable, LOGICAL_DTYPE_ATTR, None),
+        storage_dtype=np.dtype(variable.dtype),
+        name=name,
+        format_label="NetCDF",
+    )
 
 
-def saved_dtype(dtype: torch.dtype, save_precision: torch.dtype | None) -> torch.dtype:
-    """Return the dtype an output of ``dtype`` is saved in.
-
-    ``save_precision`` applies to floating-point outputs only; NetCDF holds
-    no 16-bit floats, so those are saved as float32 at least.
-    """
-
-    if save_precision is not None and dtype.is_floating_point:
-        return save_precision
-    if dtype in (torch.float16, torch.bfloat16):
-        return torch.float32
-    return dtype
-
-
-def _narrowing_limit(source: torch.dtype, target: torch.dtype) -> float | None:
-    """Return the finite magnitude bound of a lossy float narrowing, if any."""
-
-    if not (source.is_floating_point and target.is_floating_point):
-        raise TypeError(
-            f"unsupported statistics output conversion from {source} to {target}"
-        )
-    limit = torch.finfo(target).max
-    return limit if limit < torch.finfo(source).max else None
-
-
-def narrowing_flag(
-    tensor: torch.Tensor,
-    target_dtype: torch.dtype,
-    *,
-    name: str,
-) -> tuple[torch.Tensor, str, str] | None:
-    """Return the device flag of finite values outside the target range.
-
-    ``None`` when ``target_dtype`` holds every value of the tensor's dtype.
-    ``tensor`` holds logical values; encoded storage is decoded by its owner.
-    The magnitude is compared before rounding: a value that would round to
-    the target's largest finite value is still outside its range.
-    """
-
-    source = tensor.detach()
-    if source.dtype == target_dtype:
-        return None
-    limit = _narrowing_limit(source.dtype, target_dtype)
-    if limit is None:
-        return None
-    if source.numel():
-        magnitude = torch.nan_to_num(source, nan=0.0, posinf=0.0, neginf=0.0)
-        outside = magnitude.abs_().amax() > limit
-    else:
-        outside = torch.zeros((), dtype=torch.bool, device=source.device)
-    return outside, name, str(target_dtype).removeprefix("torch.")
-
-
-def raise_narrowing_failures(
-    flags: tuple[tuple[torch.Tensor, str, str], ...] | list,
-    observed: list[bool] | None = None,
-) -> None:
-    """Raise the first failed narrowing check; ``observed`` holds host values.
-
-    Without ``observed`` the flags are read back in one device transfer.
-    """
-
-    if not flags:
-        return
-    if observed is None:
-        device = flags[0][0].device
-        observed = (
-            torch.stack([failure.to(device=device) for failure, _name, _label in flags])
-            .cpu()
-            .tolist()
-        )
-    for outside, (_failure, name, label) in zip(observed, flags, strict=True):
-        if outside:
-            raise OverflowError(
-                f"statistics output {name!r} contains values outside {label} range"
-            )
+__all__ = [
+    "BOOL_LOGICAL_DTYPE",
+    "BOOL_NETCDF_READ_DTYPES",
+    "BOOL_NETCDF_STORAGE_DTYPE",
+    "COMPLETE_DATA_ATTR",
+    "LOGICAL_DTYPE_ATTR",
+    "decode_netcdf_logical_array",
+    "narrowing_flag",
+    "netcdf_dtype_encoding",
+    "raise_narrowing_failures",
+    "read_netcdf_values",
+    "saved_dtype",
+]

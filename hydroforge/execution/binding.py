@@ -14,7 +14,7 @@ the call sink of a managed step outside recordings, where it launches at once.
 from __future__ import annotations
 
 from collections.abc import Iterable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import Enum
 from math import prod
 from types import MappingProxyType
@@ -42,6 +42,9 @@ from hydroforge.kernels.spec import KernelSpec, KernelWorkspace
 
 if TYPE_CHECKING:
     from hydroforge.execution.session import ModelRuntime
+    from hydroforge.parallel.halo import FieldLayout
+
+Storage = tuple[torch.device, int]
 
 
 class UnboundKernelArgument(KeyError):
@@ -57,7 +60,14 @@ class BindingResolution:
     owner: str | None = None
 
 
-def _contributions(
+def storage_of(tensor: torch.Tensor) -> Storage:
+    """The storage a tensor views: itself, not its address (empty storages
+    all sit at 0)."""
+
+    return tensor.device, tensor.untyped_storage()._cdata
+
+
+def halo_contributions(
     spec: KernelSpec, arguments: Mapping[str, Any]
 ) -> tuple[torch.Tensor, ...]:
     """One field per contributed storage, disjoint from this call's copies.
@@ -66,21 +76,17 @@ def _contributions(
     ABI names and views must not give one storage incompatible ghost states.
     """
 
-    def storage(tensor: torch.Tensor) -> tuple[torch.device, int]:
-        # The storage itself, not its address: empty storages all sit at 0.
-        return tensor.device, tensor.untyped_storage()._cdata
-
-    fields: dict[tuple[torch.device, int], tuple[str, torch.Tensor]] = {}
+    fields: dict[Storage, tuple[str, torch.Tensor]] = {}
     for name in spec.contributes:
         tensor = arguments.get(name)
         if isinstance(tensor, torch.Tensor):
-            fields.setdefault(storage(tensor), (name, tensor))
+            fields.setdefault(storage_of(tensor), (name, tensor))
     if fields:
         for name in spec.halo:
             tensor = arguments.get(name)
             if not isinstance(tensor, torch.Tensor) or not tensor.numel():
                 continue
-            found = fields.get(storage(tensor))
+            found = fields.get(storage_of(tensor))
             if found is not None and found[1].numel():
                 raise ValueError(
                     f"{spec.name}: contributed {found[0]!r} aliases halo "
@@ -88,6 +94,37 @@ def _contributions(
                     "copies together"
                 )
     return tuple(tensor for _, tensor in fields.values())
+
+
+def halo_reads(
+    runtime: ModelRuntime, spec: KernelSpec, arguments: Mapping[str, Any]
+) -> list[tuple[torch.Tensor, FieldLayout]]:
+    """The fields a call reads ghost rows of (``KernelSpec.halo``), each once,
+    in the layout whose depth holds every row its reads reach."""
+
+    from hydroforge.parallel.halo import deeper, read_depth
+
+    found: dict[int, tuple[torch.Tensor, FieldLayout]] = {}
+    for name, distance in spec.halo.items():
+        tensor = arguments[name]
+        if tensor is None:
+            continue
+        if isinstance(distance, str):
+            distance = arguments[distance]
+            if distance < 1:
+                raise ValueError(f"{spec.name}: halo distance must be positive")
+        layout = runtime.halo_layout(tensor)
+        limit = runtime.halo_depth(layout)
+        if limit and distance > limit:
+            raise ValueError(
+                f"{spec.name} reads {name} {distance} rows away; the "
+                f"slab holds {limit} ghost rows"
+            )
+        depth = read_depth(distance, limit)
+        if id(tensor) in found:
+            depth = deeper(depth, found[id(tensor)][1].depth)
+        found[id(tensor)] = tensor, replace(layout, depth=depth)
+    return list(found.values())
 
 
 class KernelBinder:
@@ -132,50 +169,22 @@ class KernelBinder:
         its contributions are summed into their owners after it.
         """
 
-        from hydroforge.parallel.halo import MAX_FIELDS
-
         spec = registry.spec_for(self.runtime.plan.backend)
-        halo = self.runtime.halo if spec.contributes else None
-        if halo is not None:
-            bound, _ = self.arguments(registry, supplied)
-            sums = _contributions(spec, bound)
-            for tensor in sums:
-                layout = self.runtime.halo_layout(tensor)
-                halo.exchange((), [], "accumulate", tensor, layout)
-            self._launch(registry, spec, supplied)
-            for start in range(0, len(sums), MAX_FIELDS):
-                chunk = sums[start : start + MAX_FIELDS]
-                halo.exchange(
-                    chunk, [self.runtime.halo_layout(t) for t in chunk], "accumulate"
-                )
-            return
-        self._launch(registry, spec, supplied)
-
-    def _launch(
-        self, registry: BackendRegistry, spec: Any, supplied: dict[str, Any]
-    ) -> None:
         halo = self.runtime.halo
-        if spec.halo and halo is not None:
-            from dataclasses import replace
+        if halo is None or not (spec.halo or spec.contributes):
+            self._launch(registry, supplied)
+            return
+        bound, _ = self.arguments(registry, supplied)
+        sums = halo_contributions(spec, bound)
+        layouts = [self.runtime.halo_layout(tensor) for tensor in sums]
+        for tensor, layout in zip(sums, layouts):
+            halo.exchange((), (), "accumulate", tensor, layout)
+        reads = halo_reads(self.runtime, spec, bound)
+        halo.exchange([t for t, _ in reads], [at for _, at in reads], "mirror")
+        self._launch(registry, supplied)
+        halo.exchange(sums, layouts, "accumulate")
 
-            from hydroforge.parallel.halo import MAX_FIELDS, read_depth
-
-            bound, _ = self.arguments(registry, supplied)
-            fields, layouts = [], []
-            # Each field within its read distance.
-            for name, distance in spec.halo.items():
-                tensor = bound[name]
-                if tensor is None:
-                    continue
-                if isinstance(distance, str):
-                    distance = bound[distance]
-                layout = self.runtime.halo_layout(tensor)
-                limit = self.runtime.halo_depth(layout)
-                fields.append(tensor)
-                layouts.append(replace(layout, depth=read_depth(distance, limit)))
-            for start in range(0, len(fields), MAX_FIELDS):
-                stop = start + MAX_FIELDS
-                halo.exchange(fields[start:stop], layouts[start:stop], "mirror")
+    def _launch(self, registry: BackendRegistry, supplied: dict[str, Any]) -> None:
         if not supplied:
             cached = self._launch_cache.get(id(registry))
             if cached is not None:
@@ -300,7 +309,7 @@ class KernelBinder:
                 )
             else:
                 result[name] = declared
-        _contributions(spec, arguments)
+        halo_contributions(spec, arguments)
         return MappingProxyType(result)
 
     def resolve(self, binding: KernelBinding, name: str) -> BindingResolution:

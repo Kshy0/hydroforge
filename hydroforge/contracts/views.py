@@ -173,7 +173,8 @@ class OutputUnion(HydroForgeModel):
     dimension's coordinate is each cell's flat row-major index on the global
     grid, with its index on every axis beside it; each rank writes the cells
     it owns, so ranks' files join by that coordinate. ``point_dimension`` is
-    that of the first point view among the parts, else ``"point"``.
+    that of the first point view among the parts, else ``"point"``; joining
+    with ``|`` keeps the name of the first union that declares one.
     """
 
     parts: tuple[OutputView, ...] = Field(min_length=1)
@@ -196,8 +197,14 @@ class OutputUnion(HydroForgeModel):
         return data
 
     def __or__(self, other: OutputView | OutputUnion) -> OutputUnion:
+        unions = [item for item in (self, other) if isinstance(item, OutputUnion)]
         added = other.parts if isinstance(other, OutputUnion) else (other,)
-        return OutputUnion(parts=(*self.parts, *added))
+        # Set when it was declared or taken from a point view.
+        named = [item for item in unions if "point_dimension" in item.model_fields_set]
+        return OutputUnion(
+            parts=(*self.parts, *added),
+            **({"point_dimension": named[0].point_dimension} if named else {}),
+        )
 
     @property
     def axes(self) -> tuple[str, ...]:

@@ -25,20 +25,19 @@
 // sender runs ahead. Other peers go through NCCL send/receive between the
 // two kernels, from and into local staging slots.
 //
-// An accumulate message may list one owned row twice (a periodic slab over
-// two ranks): REPEATS marks it, and its receive runs once per pass, pass p
-// adding the entries the row table ranks p-th for their row, so no two
-// threads of a launch add into one element.
+// Accumulate messages may list one owned row more than once: several peers
+// hold ghosts of it, or one peer two (a periodic slab over two ranks). The
+// receive runs in passes over all messages, pass p adding the entries the row
+// table ranks p-th for their row, so no two threads of a launch add into one
+// element.
 
 #include "peer.cuh"
 
 namespace hf_halo {
 
-constexpr int FIELDS = 8;  // hydroforge.parallel.halo.MAX_FIELDS
+constexpr int FIELDS = 16;  // hydroforge.parallel.halo.MAX_FIELDS
 constexpr int SLOTS = FIELDS + 1;  // exchanged fields and the clear field
 constexpr int LINK_PEER = 0;
-constexpr int REPEATS = 32;  // flag of the link word: some row is listed twice
-constexpr int LINK = 15;  // the link code bits
 
 }  // namespace hf_halo
 
@@ -56,9 +55,9 @@ struct HaloFields {
     int32_t clear;                 // the last slot is a field to zero
 };
 
-// Message record: peer, link (and REPEATS), ring slot (the sender's slot in
-// the receiver's ring), staging slot, the row-table offset and row count of
-// every kind, then per kind its rows within each depth 1 .. levels.
+// Message record: peer, link, ring slot (the sender's slot in the receiver's
+// ring), staging slot, the row-table offset and row count of every kind, then
+// per kind its rows within each depth 1 .. levels.
 struct HaloRing {
     char* window;          // arrivals[world], credits[world], ring
     const int64_t* peers;  // every rank's window as this process maps it
@@ -252,19 +251,10 @@ __device__ __forceinline__ bool last_block(int64_t* done, int64_t blocks) {
     return true;
 }
 
-// ``amount`` counts in a peer's window, released at system scope: the
-// stores of every block that counted before it are visible first.
-__device__ __forceinline__ void count(const int64_t* window, int64_t index,
-                                      int64_t amount = 1) {
-    unsigned long long* word =
-        reinterpret_cast<unsigned long long*>(const_cast<int64_t*>(window) + index);
-    asm volatile("red.release.sys.global.add.u64 [%0], %1;" ::"l"(word), "l"(amount) : "memory");
-}
-
-// A credit in a sender's window, released at system scope so every warp's
-// ring reads in this CTA (and prior CTAs via ``last_block``) complete before
-// the sender can overwrite the freed ring slot.
-__device__ __forceinline__ void credit(const int64_t* window, int64_t index) {
+// One more arrival or credit in a peer's window, released at system scope:
+// this block's stores into the ring (or reads from it), and those of every
+// block that counted in ``last_block`` before it, complete first.
+__device__ __forceinline__ void count(const int64_t* window, int64_t index) {
     unsigned long long* word =
         reinterpret_cast<unsigned long long*>(const_cast<int64_t*>(window) + index);
     asm volatile("red.release.sys.global.add.u64 [%0], %1;" ::"l"(word), "l"(1ull) : "memory");
@@ -277,7 +267,7 @@ __device__ void send(const HaloFields& f, const HaloRing& r, int32_t m) {
     layout(f, r, rec, s);
     if (int64_t(blockIdx.x) >= s.blocks) return;
     const int32_t peer = rec[0];
-    const bool direct = (rec[1] & LINK) == LINK_PEER;
+    const bool direct = rec[1] == LINK_PEER;
     int64_t* sent = r.state + peer;
     const int64_t n = *sent;
     char* out = nullptr;
@@ -300,12 +290,13 @@ __device__ void send(const HaloFields& f, const HaloRing& r, int32_t m) {
         for (int64_t e = begin + threadIdx.x; e < end; e += blockDim.x)
             store_bits(f.data[k] + element(f, s, r.rows, k, e) * f.size[k], 0, f.size[k]);
     }
-    if (s.packed == 0) return;
+    // A staged message leaves after the launch.
+    if (s.packed == 0 || !direct) return;
     __syncthreads();
     if (threadIdx.x == 0 && last_block(r.state + 2 * r.world + peer, s.blocks)) {
         *sent = n + 1;
         // The arrival in the receiver's window.
-        if (direct) count(reinterpret_cast<const int64_t*>(r.peers[peer]), r.rank);
+        count(reinterpret_cast<const int64_t*>(r.peers[peer]), r.rank);
     }
 }
 
@@ -319,8 +310,7 @@ __device__ void receive(const HaloFields& f, const HaloRing& r, int32_t m, int32
     // Receivers move the exchanged fields only (no clear).
     if (int64_t(blockIdx.x) >= (s.packed + r.chunk - 1) / r.chunk) return;
     const int32_t peer = rec[0];
-    const bool direct = (rec[1] & LINK) == LINK_PEER;
-    const int32_t* passes = ACCUMULATE && (rec[1] & REPEATS) ? r.rows + r.entries : nullptr;
+    const bool direct = rec[1] == LINK_PEER;
     int64_t* received = r.state + r.world + peer;
     const int64_t n = *received;
     char* in;
@@ -332,16 +322,19 @@ __device__ void receive(const HaloFields& f, const HaloRing& r, int32_t m, int32
     }
     const int64_t begin = int64_t(blockIdx.x) * r.chunk;
     const int64_t stop = begin + r.chunk < s.packed ? begin + r.chunk : s.packed;
-    if (ACCUMULATE && passes)
-        move<false, ACCUMULATE, true>(f, s, r.rows, in, begin, stop, direct, passes, pass);
+    // A single pass adds every entry.
+    if (ACCUMULATE && (pass > 0 || !last))
+        move<false, ACCUMULATE, true>(f, s, r.rows, in, begin, stop, direct, r.rows + r.entries,
+                                      pass);
     else
         move<false, ACCUMULATE>(f, s, r.rows, in, begin, stop, direct);
+    if (!direct || !last) return;
     __syncthreads();
     if (threadIdx.x == 0 &&
-        last_block(r.state + 3 * r.world + peer, (s.packed + r.chunk - 1) / r.chunk) && last) {
+        last_block(r.state + 3 * r.world + peer, (s.packed + r.chunk - 1) / r.chunk)) {
         *received = n + 1;
         // The credit in the sender's window: the slot is free again.
-        if (direct) credit(reinterpret_cast<const int64_t*>(r.peers[peer]), r.world + r.rank);
+        count(reinterpret_cast<const int64_t*>(r.peers[peer]), r.world + r.rank);
     }
 }
 
@@ -353,19 +346,22 @@ __global__ void halo_send(HaloFields f, HaloRing r, int32_t first) {
     hf_halo::send<ACCUMULATE>(f, r, first + blockIdx.y);
 }
 
-// A message with repeated rows (accumulate) launches once per pass.
+// Pass ``pass`` of every message (a mirror takes one).
 template <bool ACCUMULATE>
 __global__ void halo_receive(HaloFields f, HaloRing r, int32_t first, int32_t pass,
                              int32_t last) {
     hf_halo::receive<ACCUMULATE>(f, r, first + blockIdx.y, pass, last != 0);
 }
 
-// A mirror whose messages all go to mapped peers: sends (lower blocks,
-// dispatched first) then receives, in one launch.
-__global__ void halo_mirror(HaloFields f, HaloRing r, int32_t sends, int32_t count,
-                            int32_t receives) {
+// An exchange whose messages all go to mapped peers: sends (lower blocks,
+// dispatched first) and the first pass of the receives, in one launch. The
+// sends touch ghost rows only where the receives touch owned rows, or the
+// other way round.
+template <bool ACCUMULATE>
+__global__ void halo_exchange(HaloFields f, HaloRing r, int32_t sends, int32_t count,
+                              int32_t receives, int32_t last) {
     if (int32_t(blockIdx.y) < count)
-        hf_halo::send<false>(f, r, sends + blockIdx.y);
+        hf_halo::send<ACCUMULATE>(f, r, sends + blockIdx.y);
     else
-        hf_halo::receive<false>(f, r, receives + blockIdx.y - count, 0, true);
+        hf_halo::receive<ACCUMULATE>(f, r, receives + blockIdx.y - count, 0, last != 0);
 }

@@ -17,6 +17,7 @@ from __future__ import annotations
 import os
 import socket
 from collections.abc import Mapping
+from itertools import count
 from typing import Any, Literal, NoReturn, Self
 
 import torch
@@ -30,7 +31,7 @@ from hydroforge.parallel.launch import (
     _rank_environment,
     _rendezvous_environment,
     _world_size_environment,
-    get_local_process_rank,
+    declared_local_rank,
     require_launcher_environment,
 )
 from hydroforge.parallel.launch import (
@@ -406,7 +407,8 @@ def _device_identity(
         # Best effort only: a rank that raised here would skip the consensus
         # and leave its peers waiting.
         uuid = None
-    if uuid is not None:
+    # ROCm runtimes without the property report sixteen zero bytes.
+    if uuid is not None and str(uuid).removeprefix("GPU-").strip("0-"):
         return f"{socket.gethostname()}/{device.type}/{uuid}"
     # Without a UUID, a per-process visibility mask still tells per-task
     # binding (different masks) apart from sharing (same mask and index).
@@ -597,6 +599,46 @@ def _select_agreed_device(
     )
 
 
+def _host_store() -> Any:
+    """The default group's store, or ``None`` (MPI groups have none)."""
+
+    from torch.distributed.distributed_c10d import _get_default_store
+
+    store = _get_default_store()
+    return None if store is None else dist.PrefixStore("hydroforge/host", store)
+
+
+def _publish_host(declared: int | None) -> None:
+    store = _host_store()
+    if store is not None:
+        rank = "" if declared is None else declared
+        store.set(str(dist.get_rank()), f"{socket.gethostname()} {rank}")
+
+
+def _rank_on_host() -> int:
+    """This process's number among the default group's ranks on its host.
+
+    For groups whose launcher declared no local rank (``mp.spawn`` with an
+    explicit ``init_process_group``): binding every rank to device 0 would
+    make them share it. The numbers no rank of the host declared go to the
+    others in rank order. Reads the group's store, so it needs no device;
+    every rank must have called :func:`_publish_host`.
+    """
+
+    store, host = _host_store(), socket.gethostname()
+    if store is None:
+        return 0
+    others, taken = [], set()
+    for rank in range(dist.get_world_size()):
+        name, _, declared = store.get(str(rank)).decode().partition(" ")
+        if name == host and declared:
+            taken.add(int(declared))
+        elif name == host:
+            others.append(rank)
+    free = (number for number in count() if number not in taken)
+    return dict(zip(others, free, strict=False))[dist.get_rank()]
+
+
 def _setup_distributed_trusted(
     request: _DistributedSetupRequest,
 ) -> DistributedContext:
@@ -604,7 +646,13 @@ def _setup_distributed_trusted(
 
     environment = dict(os.environ)
     raw_world_size, ws_env = _world_size_environment(environment)
-    local_rank = get_local_process_rank(environment)
+    local_rank = declared_local_rank(environment)
+    grouped = ProcessTopology.capture().world_size > 1
+    if grouped:
+        # Also from a rank with a declared local rank: others may lack one.
+        _publish_host(local_rank)
+    if local_rank is None:
+        local_rank = _rank_on_host() if grouped else 0
     local_count = _local_process_count(environment)
     if local_count is not None and local_rank >= local_count:
         raise ValueError(

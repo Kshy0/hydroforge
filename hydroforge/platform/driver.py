@@ -69,9 +69,10 @@ def driver_error(result: int) -> str:
 def bind_primary_context(device: torch.device | int) -> None:
     """Make the device's primary context current on this thread.
 
-    Driver calls need it; any runtime call binds it, and a stream query does
-    so without waiting for the device's queued work.  Call inside
-    ``torch.cuda.device(device)``.
+    Driver calls need it; any runtime call binds it, and asking whether the
+    current stream captures does so without waiting for the device's queued
+    work, also inside a capture.  Call inside ``torch.cuda.device(device)``.
     """
 
-    torch.cuda.current_stream(device).query()
+    del device
+    torch.cuda.is_current_stream_capturing()

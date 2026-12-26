@@ -142,10 +142,18 @@ def normalize_units(units: str) -> str:
     parts = text.replace("**", "^").split("/")
     terms: list[tuple[str, int]] = []
     for index, part in enumerate(parts):
-        tokens = [token for token in re.split(r"[\s*·.]+", part) if token]
-        if not tokens and index:
+        # A point before a symbol multiplies, but not within a number.
+        tokens = []
+        for factor in re.split(r"[\s*·]+", part):
+            if factor[:1].isdigit():
+                tokens.append(factor)
+            elif factor:
+                tokens.extend(re.split(r"\.(?=[^\W\d]|°)", factor))
+        if not tokens and (index or part):
             return text
         for token in tokens:
+            if token == "1":
+                continue
             match = _TERM.match(token)
             if match is None:
                 return text

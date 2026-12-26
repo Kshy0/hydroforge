@@ -181,6 +181,8 @@ class NcclComm:
     disjoint ``members`` (one per node) without creating process groups.
     """
 
+    failed = False
+
     def __init__(
         self,
         library: NcclLibrary,
@@ -223,6 +225,12 @@ class NcclComm:
                 "ncclCommInitRank",
             )
 
+    def check(self, result: int, what: str) -> None:
+        """Raise when a call on this communicator failed; it can only be aborted then."""
+
+        self.failed = self.failed or result != 0
+        self.library.check(result, what)
+
     def properties(self) -> dict[str, Any]:
         """Device API support and the GIN type NCCL found for this rank."""
 
@@ -250,10 +258,10 @@ class NcclComm:
     def close(self) -> None:
         handle, self.handle = self.handle, ctypes.c_void_p()
         if handle:
+            # Destroying a communicator after a failed call may crash (NCCL 2.29).
+            what = "ncclCommAbort" if self.failed else "ncclCommDestroy"
             with torch.cuda.device(self.device):
-                self.library.check(
-                    self.library.handle.ncclCommDestroy(handle), "ncclCommDestroy"
-                )
+                self.library.check(getattr(self.library.handle, what)(handle), what)
 
 
 class _DeviceArray:
@@ -299,7 +307,7 @@ class NcclWindow:
             try:
                 # Only a successful registration is a window to deregister.
                 window = ctypes.c_void_p()
-                library.check(
+                comm.check(
                     handle.ncclCommWindowRegister(
                         comm.handle,
                         self.address,
@@ -349,7 +357,7 @@ class NcclWindow:
         actions = []
         if window:
             actions.append(
-                lambda: library.check(
+                lambda: self.comm.check(
                     library.handle.ncclCommWindowDeregister(self.comm.handle, window),
                     "ncclCommWindowDeregister",
                 )
@@ -373,11 +381,12 @@ class PeerWindow:
 
     One communicator over the whole group first: its load/store team may
     span nodes (a multi-node NVLink fabric). When some rank gets no window
-    (NCCL has no device API across these nodes), one communicator per node
-    instead, so the ranks of a node still reach each other. ``peers[r]`` is
-    group rank ``r``'s window as this process maps it, 0 when unreachable;
-    ``scope`` is ``"group"`` or ``"node"``; ``properties`` what NCCL reported
-    for the whole group, ``node_properties`` for this rank's node.
+    (NCCL has no device API across these nodes; 2.29 announces one and then
+    fails to register), one communicator per node instead, so the ranks of a
+    node still reach each other. ``peers[r]`` is group rank ``r``'s window as
+    this process maps it, 0 when unreachable; ``scope`` is ``"group"`` or
+    ``"node"``; ``properties`` what NCCL reported for the whole group, with
+    the failure under ``"window"``, ``node_properties`` for this rank's node.
 
     ``group`` may be a subgroup of WORLD. The per-node communicators are
     made over ``group`` itself (:class:`NcclComm` ``members``), so no
@@ -403,13 +412,15 @@ class PeerWindow:
             comm = self._take(NcclComm(library, group, device))
             self.properties = comm.properties()
             self.node_properties: dict[str, Any] = {}
-            window = self._take(NcclWindow(comm, nbytes))
-            everyone: list[Any] = [None] * world
-            dist.all_gather_object(everyone, window.registered, group=group)
-            if all(everyone):
+            window, everyone, failure = self._register(comm, nbytes, group)
+            if all(value is True for value in everyone):
                 self.scope = "group"
                 self.tensor, self.peers = window.tensor, window.peers
                 return
+            if failure and len(set(nodes)) == 1:
+                raise RuntimeError(failure)
+            if failure:
+                self.properties["window"] = failure
             self.close()
             self.scope = "node"
             self.peers = [0] * world
@@ -418,7 +429,9 @@ class PeerWindow:
             members = [r for r in range(world) if nodes[r] == nodes[rank]]
             local = self._take(NcclComm(library, group, device, members))
             self.node_properties = local.properties()
-            window = self._take(NcclWindow(local, nbytes))
+            window, _everyone, failure = self._register(local, nbytes, group)
+            if failure:
+                raise RuntimeError(failure)
             if window.registered:
                 self.tensor = window.tensor
                 for position, peer in enumerate(window.peers):
@@ -426,6 +439,31 @@ class PeerWindow:
         except BaseException:
             with cleanup_on_exit("NCCL peer window construction", (self.close,)):
                 raise
+
+    def _register(
+        self, comm: NcclComm, nbytes: int, group: Any
+    ) -> tuple[Any, list[Any], str | None]:
+        """This rank's window, what every rank of ``group`` got (registered or
+        not, or its error) and the first error.
+
+        NCCL aborts a communicator on all of its ranks or destroys it on all
+        of them: an error on one rank marks the communicators of every rank.
+        """
+
+        import torch.distributed as dist
+
+        window: Any = None
+        try:
+            window = self._take(NcclWindow(comm, nbytes))
+            state: bool | str = window.registered
+        except RuntimeError as error:
+            state = str(error)
+        everyone: list[Any] = [None] * dist.get_world_size(group)
+        dist.all_gather_object(everyone, state, group=group)
+        failure = next((v for v in everyone if isinstance(v, str)), None)
+        if failure is not None:
+            comm.failed = True
+        return window, everyone, failure
 
     def _take(self, resource: Any) -> Any:
         self._closers.insert(0, resource.close)

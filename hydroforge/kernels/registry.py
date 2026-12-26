@@ -393,7 +393,8 @@ class BackendRegistry(HydroForgeModel):
         if sink is None:
             raise ValueError(
                 f"{self.name} may be called only inside a managed model step, "
-                "initialize_model_state or a @between_steps method"
+                "initialize_model_state, a @between_steps method or an "
+                "update_structure hook"
             )
         sink.call(self, arguments)
 

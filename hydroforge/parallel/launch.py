@@ -168,8 +168,15 @@ def get_local_process_rank(environment: Mapping[str, str] | None = None) -> int:
     ``LOCAL_RANK`` is written by the innermost launcher (``torchrun``) and is
     authoritative: scheduler variables inherited from an outer ``srun`` or
     ``mpirun`` describe the launcher task, not this worker. Without
-    ``LOCAL_RANK`` the scheduler variables must agree with each other.
+    ``LOCAL_RANK`` the scheduler variables must agree with each other. A
+    process no launcher started is local rank 0.
     """
+
+    return declared_local_rank(environment) or 0
+
+
+def declared_local_rank(environment: Mapping[str, str] | None = None) -> int | None:
+    """The local rank the launcher declares, ``None`` without one."""
 
     local_rank = _environment_index("LOCAL_RANK", environment=environment)
     if local_rank is not None:
@@ -182,7 +189,7 @@ def get_local_process_rank(environment: Mapping[str, str] | None = None) -> int:
     ranks = set(observed.values())
     if len(ranks) > 1:
         raise ValueError(f"conflicting local-rank environment: {observed}")
-    return next(iter(ranks), 0)
+    return next(iter(ranks), None)
 
 
 def _local_process_count(environment: Mapping[str, str] | None = None) -> int | None:

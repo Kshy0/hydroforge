@@ -17,9 +17,10 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 from types import MappingProxyType
-from typing import Any, NoReturn
+from typing import TYPE_CHECKING, Any, NoReturn
 from uuid import uuid4
 
 import numpy as np
@@ -33,6 +34,11 @@ from hydroforge.core.errors import (
 )
 from hydroforge.core.events import emit
 from hydroforge.data.input import InputProxy
+from hydroforge.io.adios2.checkpoint import (
+    merge_bp5_construction_parts,
+    write_bp5_construction_input,
+)
+from hydroforge.io.adios2.options import Adios2Options
 from hydroforge.io.construction_input import (
     SLAB_COORDINATES,
     is_slab_coordinate,
@@ -42,7 +48,21 @@ from hydroforge.io.construction_input import (
     transient_coordinate,
     write_construction_input,
 )
-from hydroforge.io.files import atomic_output_path, publish_file
+from hydroforge.io.files import (
+    atomic_output_directory,
+    atomic_output_path,
+    publish_file,
+    remove_path,
+    replace_directory,
+)
+from hydroforge.io.zarr.checkpoint import (
+    merge_zarr_construction_parts,
+    write_zarr_construction_input,
+)
+from hydroforge.io.zarr.options import ZarrOptions
+
+if TYPE_CHECKING:
+    from hydroforge.declare.model import OutputConfig
 
 
 @dataclass(frozen=True, slots=True)
@@ -78,11 +98,116 @@ class _CheckpointSaveStage:
     groups: dict[str, str]
 
 
-def _torch_numpy_dtype(name: str, dtype: torch.dtype) -> np.dtype:
-    """Return the NetCDF-writable NumPy dtype of one Torch dtype; 16-bit
-    floats (NetCDF has none) are written as float32, exactly."""
+@dataclass(frozen=True, slots=True)
+class _CheckpointFormat:
+    """How one checkpoint container writes, merges, publishes and reopens."""
 
-    if dtype in (torch.float16, torch.bfloat16):
+    suffix: str
+    # Stores are directories; NetCDF checkpoints are files.
+    directory: bool
+    # 16-bit floats are kept as float16 instead of widened to float32.
+    native_float16: bool
+    # ``write(path, values, *, single, partitions, axes, **fingerprint)``
+    write: Callable[..., None]
+    # ``merge(path, parts, *, partitions, axes, **fingerprint)``
+    merge: Callable[..., None]
+    publish: Callable[[Path, Path], None]
+    reopen: Callable[[Path], InputProxy]
+
+
+def _checkpoint_format(config: OutputConfig) -> _CheckpointFormat:
+    """Return the checkpoint container ``config`` selects.
+
+    A single part is the checkpoint itself; rank parts are compressed once,
+    by the merge.
+    """
+
+    fmt = config.effective_checkpoint_format
+    if fmt == "zarr":
+        part_options = ZarrOptions(compressor="none", sharding=False)
+
+        def write_zarr(path: Path, values: Any, *, single: bool, **kwargs: Any) -> None:
+            write_zarr_construction_input(
+                path,
+                values,
+                zarr_options=config.zarr if single else part_options,
+                **kwargs,
+            )
+
+        def merge_zarr(path: Path, parts: tuple[Path, ...], **kwargs: Any) -> None:
+            with atomic_output_directory(path) as temporary:
+                merge_zarr_construction_parts(
+                    temporary, parts, zarr_options=config.zarr, **kwargs
+                )
+
+        return _CheckpointFormat(
+            suffix=".zarr",
+            directory=True,
+            native_float16=True,
+            write=write_zarr,
+            merge=merge_zarr,
+            publish=replace_directory,
+            reopen=partial(InputProxy.from_zarr, lazy=True),
+        )
+    if fmt == "adios2":
+        part_options = Adios2Options(compressor="none")
+
+        def write_bp5(path: Path, values: Any, *, single: bool, **kwargs: Any) -> None:
+            write_bp5_construction_input(
+                path,
+                values,
+                adios2_options=config.adios2 if single else part_options,
+                **kwargs,
+            )
+
+        def merge_bp5(path: Path, parts: tuple[Path, ...], **kwargs: Any) -> None:
+            with atomic_output_directory(path) as temporary:
+                merge_bp5_construction_parts(
+                    temporary, parts, adios2_options=config.adios2, **kwargs
+                )
+
+        return _CheckpointFormat(
+            suffix=".bp",
+            directory=True,
+            native_float16=False,
+            write=write_bp5,
+            merge=merge_bp5,
+            publish=replace_directory,
+            reopen=partial(InputProxy.from_bp5, lazy=True),
+        )
+
+    def write_netcdf(path: Path, values: Any, *, single: bool, **kwargs: Any) -> None:
+        write_construction_input(
+            path,
+            values,
+            netcdf_options=config.checkpoint_netcdf if single else {},
+            **kwargs,
+        )
+
+    def merge_netcdf(path: Path, parts: tuple[Path, ...], **kwargs: Any) -> None:
+        with atomic_output_path(path) as temporary:
+            merge_construction_parts(
+                temporary, parts, netcdf_options=config.checkpoint_netcdf, **kwargs
+            )
+
+    return _CheckpointFormat(
+        suffix=".nc",
+        directory=False,
+        native_float16=False,
+        write=write_netcdf,
+        merge=merge_netcdf,
+        publish=publish_file,
+        reopen=partial(InputProxy.from_nc, lazy=True),
+    )
+
+
+def _torch_numpy_dtype(
+    name: str, dtype: torch.dtype, *, native_float16: bool = False
+) -> np.dtype:
+    """Return the NumPy dtype one Torch dtype is written in; 16-bit floats
+    the container does not hold are written as float32, exactly."""
+
+    if dtype is torch.bfloat16 or (dtype is torch.float16 and not native_float16):
         return np.dtype(np.float32)
     try:
         return torch.empty(0, dtype=dtype, device="cpu").numpy().dtype
@@ -93,13 +218,14 @@ def _torch_numpy_dtype(name: str, dtype: torch.dtype) -> np.dtype:
         ) from error
 
 
-def _host_copy(name: str, value: Any) -> Any:
+def _host_copy(name: str, value: Any, *, native_float16: bool = False) -> Any:
     """Detach one construction value into host storage owned by the snapshot."""
 
     if isinstance(value, torch.Tensor):
-        dtype = _torch_numpy_dtype(name, value.dtype)
+        dtype = _torch_numpy_dtype(name, value.dtype, native_float16=native_float16)
         value = value.detach().to(device="cpu", copy=True)
-        if value.dtype in (torch.float16, torch.bfloat16):
+        if value.dtype is torch.bfloat16:
+            # NumPy has no such dtype.
             value = value.to(torch.float32)
         return value.numpy().astype(dtype, copy=False)
     if isinstance(value, np.ma.MaskedArray):
@@ -126,6 +252,7 @@ class CheckpointRuntime:
 
     def __init__(self, runtime: Any) -> None:
         self.runtime = runtime
+        self.format = _checkpoint_format(runtime.plan.output.config)
         # Asked once per materialization, after initialization; every save
         # reads the current values of what it returned.
         self.overrides = MappingProxyType(dict(runtime.owner.checkpoint_inputs()))
@@ -193,12 +320,15 @@ class CheckpointRuntime:
             )
         return failures, checkpoint_id
 
-    @staticmethod
-    def _numpy_dtype(name: str, value: Any) -> np.dtype:
+    def _numpy_dtype(self, name: str, value: Any) -> np.dtype:
         if isinstance(value, torch.dtype):
-            return _torch_numpy_dtype(name, value)
+            return _torch_numpy_dtype(
+                name, value, native_float16=self.format.native_float16
+            )
         if isinstance(value, torch.Tensor):
-            return _torch_numpy_dtype(name, value.dtype)
+            return _torch_numpy_dtype(
+                name, value.dtype, native_float16=self.format.native_float16
+            )
         return np.asarray(value).dtype
 
     def _slab_field(self, name: str) -> SlabField | None:
@@ -261,10 +391,41 @@ class CheckpointRuntime:
         axis = value.ndim - (value.ndim if rank is None else rank)
         return value.narrow(axis, 0, value.shape[axis] - ghosts)
 
+    def _override(self, name: str) -> Any:
+        """The rows this rank saves of a complete ``checkpoint_inputs`` table."""
+
+        value, rows = self.overrides[name], self._local_indices(name)
+        if rows is None:
+            return value
+        if not isinstance(value, torch.Tensor):
+            value = np.asanyarray(value)
+        runtime = self.runtime
+        slab, located = self._slab_field(name), self._located(name)
+        if slab is not None:
+            position = slab.position
+            total = runtime.slabs[slab.domain].total_of(slab.kind)
+        elif located is not None:
+            position, total = located[1], located[0].total
+        else:
+            group = runtime.plan.fields.variable_groups[name]
+            position, total = 0, runtime.partition.group_size(group)
+        shape = runtime.input.fields[name].field.tensor.shape
+        axis = value.ndim - len(shape) + position
+        if value.ndim < len(shape):
+            raise ValueError(
+                f"checkpoint_inputs() returned {name!r} of shape "
+                f"{tuple(value.shape)}; it is declared {tuple(shape)}"
+            )
+        if value.shape[axis] != total:
+            raise ValueError(
+                f"checkpoint_inputs() returned {value.shape[axis]} rows of {name!r}; "
+                f"every rank must return the complete table of {total}"
+            )
+        return value[(slice(None),) * axis + (rows,)]
+
     def _field_value(self, field: _InputField) -> Any:
-        overrides = self.overrides
-        if field.name in overrides:
-            return overrides[field.name]
+        if field.name in self.overrides:
+            return self._override(field.name)
         value = getattr(field.module, field.name)
         if value is None:
             return self._local_input_value(field.name)
@@ -294,7 +455,7 @@ class CheckpointRuntime:
             module = runtime.modules[info.module_name]
             if name in module.nc_excluded_fields or info.excluded:
                 continue
-            value = overrides[name] if name in overrides else getattr(module, name)
+            value = self._override(name) if name in overrides else getattr(module, name)
             if tensor is not None and name not in overrides:
                 value = self._owned(name, value, len(tensor.shape))
             if (
@@ -382,7 +543,9 @@ class CheckpointRuntime:
                 default = type(field.module).model_fields[field.name].default
                 if type(default) in {bool, int, float} and value == default:
                     continue
-            values[field.name] = _host_copy(field.name, value)
+            values[field.name] = _host_copy(
+                field.name, value, native_float16=self.format.native_float16
+            )
             (distributed if field.coordinate is not None else global_fields).append(
                 field.name
             )
@@ -394,7 +557,9 @@ class CheckpointRuntime:
         if coordinate is not None and group_name not in values:
             indices = runtime.partition.rank_indices(coordinate)
             values[group_name] = _host_copy(
-                group_name, runtime.input.read_local(group_name, indices)
+                group_name,
+                runtime.input.read_local(group_name, indices),
+                native_float16=self.format.native_float16,
             )
             groups[group_name] = coordinate
             distributed.append(group_name)
@@ -424,12 +589,17 @@ class CheckpointRuntime:
             values[coordinate] = _host_copy(
                 coordinate,
                 self._owned(coordinate, getattr(entry.module, entry.field_name), 1),
+                native_float16=self.format.native_float16,
             )
             groups[coordinate] = coordinate
             distributed.append(coordinate)
 
+        if plan.output.directory is None:
+            raise ValueError(
+                "model.save_state() requires OutputConfig(dir=...) for checkpoint storage"
+            )
         return _CheckpointSaveStage(
-            path=plan.output.directory / f"model_state_{timestamp}.nc",
+            path=plan.output.directory / f"model_state_{timestamp}{self.format.suffix}",
             values=dict(sorted(values.items())),
             distributed=tuple(distributed),
             global_fields=tuple(global_fields),
@@ -467,7 +637,7 @@ class CheckpointRuntime:
 
         rollback_error: BaseException | None = None
         try:
-            part.unlink(missing_ok=True)
+            remove_path(part)
         except BaseException as error:
             rollback_error = error
         rollback_failures = self.runtime.channel.gather(
@@ -545,7 +715,7 @@ class CheckpointRuntime:
         cleanup_failures = []
         for part in parts:
             try:
-                part.unlink(missing_ok=True)
+                remove_path(part)
             except BaseException as error:
                 cleanup_failures.append(
                     {"path": str(part), **failure_description(error)}
@@ -610,12 +780,12 @@ class CheckpointRuntime:
                 stage_failures,
             )
         path = stage.path
+        container = self.format
         parts = tuple(
             path.with_name(f".{path.name}.{checkpoint_id}.rank{rank}.part")
             for rank in range(plan.world_size)
         )
         part = parts[plan.rank]
-        options = plan.output.config.checkpoint_netcdf
         single = plan.world_size == 1
         axes = {
             field.name: field.partition_axis
@@ -635,16 +805,14 @@ class CheckpointRuntime:
                     rank=plan.rank,
                     path=path,
                 )
-            # A single part is the checkpoint itself; rank parts are
-            # compressed once, by the merge.
             # Rank parts carry no global attributes; the merge records the
             # option fingerprint of the published checkpoint.
-            write_construction_input(
+            container.write(
                 part,
                 stage.values,
+                single=single,
                 partitions=stage.groups,
                 axes=axes,
-                netcdf_options=options if single else {},
                 **(fingerprint if single else {}),
             )
 
@@ -652,20 +820,19 @@ class CheckpointRuntime:
             if plan.rank != 0:
                 return
             if single:
-                publish_file(part, path)
+                container.publish(part, path)
                 return
-            with atomic_output_path(path) as temporary:
-                merge_construction_parts(
-                    temporary,
-                    parts,
-                    partitions=stage.groups,
-                    axes=axes,
-                    netcdf_options=options,
-                    **fingerprint,
-                )
+            container.merge(
+                path,
+                parts,
+                partitions=stage.groups,
+                axes=axes,
+                **fingerprint,
+            )
 
         def commit() -> None:
-            if not path.is_file():
+            exists = path.is_dir() if container.directory else path.is_file()
+            if not exists:
                 raise FileNotFoundError(f"Checkpoint commit point is missing: {path}")
 
         def collect() -> None:
@@ -712,7 +879,7 @@ class CheckpointRuntime:
         )
         return self._phase(
             "reopen",
-            lambda: InputProxy.from_nc(path, lazy=True),
+            lambda: container.reopen(path),
             label="checkpoint save reopen",
             signature=after,
         )

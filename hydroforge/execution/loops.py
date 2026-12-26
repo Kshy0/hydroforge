@@ -93,13 +93,18 @@ def conditional_capture_safe(*programs: Any) -> bool:
 
 
 def predicate_has_halo(*programs: Any) -> bool:
-    """Return whether any recorded predicate loop program calls ``halo_exchange``."""
+    """Return whether any recorded predicate loop program exchanges halos.
+
+    Every rank answers alike, also one without neighbours: it takes part in
+    the loop's exit decisions although it records no exchange."""
 
     from hydroforge.execution.operators import CompiledKernelCall, DeferredKernelCall
 
     pending = [program for program in programs if program is not None]
     while pending:
         program = pending.pop()
+        if getattr(program, "exchanges_halo", False):
+            return True
         for operator in program.operators:
             if isinstance(operator, PredicateLoopOperator):
                 if operator.loop.body is not None:

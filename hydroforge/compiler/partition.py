@@ -58,7 +58,7 @@ def coordinate_identity(
     return next(iter(candidates))
 
 
-def _leading_dimension(shape: tuple[str | int, ...]) -> str | int | None:
+def leading_dimension(shape: tuple[str | int, ...]) -> str | int | None:
     """Compare symbolic axes; actual owner extents are checked at binding."""
     if not shape:
         return None
@@ -155,8 +155,8 @@ def _schema(
                 f"Field '{name}' uses dim_coords='{coordinate}', but it is "
                 "not a CoordinateField."
             )
-        axis = _leading_dimension(metadata.shape)
-        expected = _leading_dimension(fields[coordinate].shape)
+        axis = leading_dimension(metadata.shape)
+        expected = leading_dimension(fields[coordinate].shape)
         if axis != expected:
             raise ValueError(
                 f"Field '{name}' uses dim_coords='{coordinate}', but its "

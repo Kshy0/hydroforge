@@ -4,27 +4,35 @@
 # http://www.apache.org/licenses/LICENSE-2.0
 #
 
-"""Discovery and validation of the rank files of one output variable."""
+"""Discovery and validation of the rank files (or stores) of one output variable."""
 
 from __future__ import annotations
 
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, fields
 from pathlib import Path
 
-import netCDF4 as nc
 import numpy as np
 
+from hydroforge.core.arrays import has_duplicates
 from hydroforge.core.time import DateLike, canonical_calendar
-from hydroforge.io.files import SourceFiles
-from hydroforge.io.netcdf.encoding import BOOL_LOGICAL_DTYPE, LOGICAL_DTYPE_ATTR
+from hydroforge.io.adios2.read import BP5Sources
+from hydroforge.io.encoding import BOOL_LOGICAL_DTYPE, LOGICAL_DTYPE_ATTR
+from hydroforge.io.files import Container, SourceFiles, Sources, variable_container
 from hydroforge.io.netcdf.read import decoded_dtype
 from hydroforge.io.rank_output.schema import (
     POINT_DIM,
     TIME_DIM,
     RankFileHeader,
+    RankStorage,
     parse_rank_file_name,
     read_point_coordinate,
 )
+from hydroforge.io.time_encoding import date2num, num2date
+from hydroforge.io.zarr.read import ZarrSources
+
+# Upper bound on persistent read handles, well below common descriptor limits.
+_MAX_READ_HANDLES = 256
 
 
 @dataclass(frozen=True, slots=True)
@@ -69,8 +77,64 @@ class RankCatalog:
     utc_offset: str | None = None
 
 
+def capture_rank_files(
+    storage: RankStorage, paths: Iterable[Path], var_name: str, *, label: str
+) -> Sources:
+    """Capture the files of ``storage`` at ``paths`` that hold ``var_name``.
+
+    A per-variable file holds its variable by name.  The other storages keep
+    every output of a run together, so a file of another run may lack it.
+    """
+
+    paths = tuple(paths)
+    max_open = min(_MAX_READ_HANDLES, max(8, len(paths)))
+    if storage == "zarr":
+        files = ZarrSources.capture(paths, label=label)
+    elif storage == "adios2":
+        files = BP5Sources.capture(
+            paths, label=label, output=var_name, max_open=max_open
+        )
+    else:
+        files = SourceFiles.capture(paths, label=label, max_open=max_open)
+    if storage == "netcdf":
+        return files
+    held = [path for path in paths if _holds_output(files, path, var_name)]
+    if len(held) == len(paths):
+        return files
+    files.close()
+    return capture_rank_files(storage, held, var_name, label=label)
+
+
+def newest_rank_files(
+    candidates: Mapping[RankStorage, Iterable[Path]], var_name: str, *, label: str
+) -> tuple[RankStorage, Sources] | None:
+    """Capture the storage of ``var_name`` written last among ``candidates``."""
+
+    newest = None
+    newest_mtime = -1
+    for storage, paths in candidates.items():
+        files = capture_rank_files(storage, paths, var_name, label=label)
+        mtime = max((found.mtime_ns for found in files.identities.values()), default=-1)
+        if mtime > newest_mtime:
+            if newest is not None:
+                newest[1].close()
+            newest, newest_mtime = (storage, files), mtime
+        else:
+            files.close()
+    return newest
+
+
+def _holds_output(files: Sources, path: Path, var_name: str) -> bool:
+    try:
+        with files.open_container(path) as dataset:
+            return var_name in variable_container(dataset, var_name).variables
+    except KeyError:
+        # The BP5 view of one output exists only where the store holds it.
+        return False
+
+
 def _file_layout(
-    dataset: nc.Dataset,
+    dataset: Container,
     header: RankFileHeader,
     *,
     var_name: str,
@@ -148,7 +212,7 @@ class _ScannedRank:
 
 
 def _scan_rank(
-    files: SourceFiles,
+    files: Sources,
     rank: int,
     years: tuple[int | None, ...],
     paths: tuple[Path, ...],
@@ -163,7 +227,8 @@ def _scan_rank(
     committed: list[int] = []
     clocks: set[str | None] = set()
     for path in paths:
-        with files.open_netcdf(path) as dataset:
+        with files.open_container(path) as root:
+            dataset = variable_container(root, var_name)
             header = RankFileHeader.read(dataset, path=path)
             clocks.add(header.utc_offset)
             if len(clocks) > 1:
@@ -211,8 +276,9 @@ def _scan_rank(
 
 
 def _rank_timeline(
-    files: SourceFiles,
+    files: Sources,
     scanned: _ScannedRank,
+    var_name: str,
 ) -> tuple[list[DateLike], tuple[tuple[int, int], ...], str, str]:
     """Decode one rank's committed timestamps across its files."""
 
@@ -223,8 +289,8 @@ def _rank_timeline(
     for path, year, steps in zip(
         scanned.paths, scanned.years, scanned.committed, strict=True
     ):
-        with files.open_netcdf(path) as dataset:
-            variable = dataset.variables[TIME_DIM]
+        with files.open_container(path) as root:
+            variable = variable_container(root, var_name).variables[TIME_DIM]
             file_units = getattr(variable, "units", None)
             if not isinstance(file_units, str) or not file_units.strip():
                 raise ValueError(f"time variable in {path.name} has no CF units")
@@ -247,7 +313,7 @@ def _rank_timeline(
             raise ValueError(
                 f"time variable in {path.name} must contain finite numeric values"
             )
-        decoded = list(nc.num2date(values, units=file_units, calendar=file_calendar))
+        decoded = list(num2date(values, units=file_units, calendar=file_calendar))
         if year is not None and any(instant.year != year for instant in decoded):
             observed = sorted({instant.year for instant in decoded})
             raise ValueError(
@@ -264,11 +330,12 @@ def _rank_timeline(
 
 
 def scan_rank_files(
-    files: SourceFiles,
+    files: Sources,
     var_name: str,
     *,
     coord_name: str | None,
     split_by_year: bool,
+    storage: RankStorage = "netcdf",
 ) -> RankCatalog:
     """Validate the captured candidate files of ``var_name`` as one output.
 
@@ -283,7 +350,21 @@ def scan_rank_files(
     parsed_paths: dict[Path, tuple[int, int | None]] = {}
     run_ids: dict[Path, str] = {}
     for path in files.identities:
-        parsed = parse_rank_file_name(path.name, var_name, split_by_year=split_by_year)
+        with files.open_container(path) as root:
+            dataset = variable_container(root, var_name)
+            run_ids[path] = RankFileHeader.read(dataset, path=path).run_id
+    if len(set(run_ids.values())) > 1:
+        newest = max(run_ids, key=lambda path: files.identities[path].mtime_ns)
+        run_ids = {
+            path: run_id
+            for path, run_id in run_ids.items()
+            if run_id == run_ids[newest]
+        }
+    # An earlier run may have named its files under the other setting.
+    for path in run_ids:
+        parsed = parse_rank_file_name(
+            path.name, var_name, split_by_year=split_by_year, storage=storage
+        )
         if parsed is None:
             raise ValueError(
                 f"candidate output file {path.name!r} does not match the "
@@ -291,15 +372,6 @@ def scan_rank_files(
                 "rank naming contract"
             )
         parsed_paths[path] = parsed
-        with files.open_netcdf(path) as dataset:
-            run_ids[path] = RankFileHeader.read(dataset, path=path).run_id
-    if len(set(run_ids.values())) > 1:
-        newest = max(run_ids, key=lambda path: files.identities[path].mtime_ns)
-        parsed_paths = {
-            path: parsed
-            for path, parsed in parsed_paths.items()
-            if run_ids[path] == run_ids[newest]
-        }
 
     by_rank: dict[int, dict[int | None, Path]] = {}
     for path, (rank, year) in parsed_paths.items():
@@ -374,18 +446,18 @@ def scan_rank_files(
     ]
     if coordinates:
         combined = np.concatenate(coordinates)
-        if np.unique(combined).size != combined.size:
+        if has_duplicates(combined):
             raise ValueError(
                 "output coordinates contain duplicate IDs across rank files"
             )
 
-    timelines = [_rank_timeline(files, entry) for entry in scanned]
+    timelines = [_rank_timeline(files, entry, var_name) for entry in scanned]
     common_length = min(len(datetimes) for datetimes, *_rest in timelines)
     if common_length == 0:
         raise ValueError("rank outputs have no common committed time steps")
     datetimes, _offsets, time_units, calendar = timelines[0]
     times = tuple(datetimes[:common_length])
-    time_values = np.asarray(nc.date2num(list(times), time_units, calendar))
+    time_values = np.asarray(date2num(list(times), time_units, calendar))
     for entry, (datetimes, _offsets, _units, other_calendar) in zip(
         scanned[1:], timelines[1:], strict=True
     ):
@@ -395,7 +467,7 @@ def scan_rank_files(
                 f"from rank 0 {calendar!r}"
             )
         observed_values = np.asarray(
-            nc.date2num(datetimes[:common_length], time_units, calendar)
+            date2num(datetimes[:common_length], time_units, calendar)
         )
         if not np.array_equal(observed_values, time_values):
             raise ValueError(

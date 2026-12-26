@@ -17,8 +17,8 @@ and both give every rank read-only *ghost* rows of rows other ranks own:
   contiguous row blocks with ``halo`` ghost rows on each side
   (kinds ``cell`` and ``face`` for its staggered axis).
 
-:meth:`HaloRuntime.exchange` exchanges up to :data:`MAX_FIELDS` fields of
-any of these kinds in one call, recorded by the schedule for kernels
+:meth:`HaloRuntime.exchange` exchanges fields of any of these kinds, up to
+:data:`MAX_FIELDS` in one launch, recorded by the schedule for kernels
 declaring ``halo`` or ``contributes`` on fields declared ``halo=True``
 (:mod:`hydroforge.execution.halo_schedule`): ``"mirror"`` gives ghost rows
 their owners' values, ``"accumulate"`` adds what ghost rows hold to their
@@ -57,11 +57,12 @@ the sender stores message ``n`` into slot ``n % DEPTH`` only after the
 receiver credited message ``n - DEPTH`` (read it into its ghost rows), so
 no message overwrites one still unread, however far a rank runs ahead
 (``halo.cu``).
-A periodic slab over two ranks can hold two ghosts of one owned row on the
-same peer, so the accumulate message from that peer lists the row twice:
-its owner then adds the message in passes (the first entry of every row,
-then the second), each pass touching a row once, so every contribution
-lands, in the same order on every backend.
+Several ranks may hold ghosts of one owned row, and one rank two of them (a
+periodic slab over two ranks), so the accumulate messages an owner receives
+can list a row more than once. The owner adds them all in passes: pass ``p``
+the ``p``-th entry of every row, counted through the messages in ascending
+peer order, so a pass touches a row once and contributions add in the same
+order on every backend.
 Counters live on the device and count against each rank's own, so any
 number of identical executions on every rank (capture warm-ups included)
 keep the protocol consistent; its buffers use the ``remote`` access mode,
@@ -78,10 +79,15 @@ from typing import Any, Literal
 import numpy as np
 import torch
 
+from hydroforge.core.arrays import sorted_unique
 from hydroforge.core.errors import cleanup_on_exit
 
 # Fields one exchange carries (halo.cu): wider batches are split.
-MAX_FIELDS = 8
+MAX_FIELDS = 16
+# Fields of the widest row a message slot holds. Most fields are narrower
+# (one level, one species), so an exchange of MAX_FIELDS usually fits; one
+# that does not is split.
+SLOT_FIELDS = 8
 # Ring slots of a directed pair (a power of two): a sender may run this many
 # messages ahead of the receiver's credits.
 DEPTH = 4
@@ -91,7 +97,6 @@ KEY, CELL, FACE = KINDS[:3]
 _FACE_KINDS = frozenset(KINDS[2::2])
 LINKS = ("peer", "nccl", "host")
 _LINK_CODE = {name: code for code, name in enumerate(LINKS)}
-_REPEATS = 32  # halo.cu: an accumulate receive adds into some row twice
 # A message record (halo.cu): peer, link, ring slot, staging slot, the row
 # table offset and row count of every kind, then (HaloPlan.levels per kind)
 # its rows within each depth.
@@ -161,7 +166,7 @@ def ghost_rows(
         targets = [t[rows[r]] for t, rows in references]
         targets = np.concatenate(targets) if targets else np.zeros(0, np.int64)
         targets = targets[(targets >= 0) & (owner[targets] != r)]
-        ghosts.append(np.unique(targets))
+        ghosts.append(sorted_unique(targets))
     return ghosts
 
 
@@ -491,35 +496,15 @@ class FieldLayout:
 def layout_code(layout: FieldLayout) -> int:
     """One field's layout as an int32 compile-time constant."""
 
+    if not 0 <= layout.axis < 16:
+        raise ValueError("halo fields have at most sixteen dimensions")
     if not 0 <= layout.depth < 2**15:
         raise ValueError(f"halo depth out of range: {layout.depth}")
-    return pack_layouts([layout])[0] | layout.depth << 8
+    return layout.depth << 8 | layout.axis << 3 | KINDS.index(layout.kind)
 
 
 def code_layout(code: int) -> FieldLayout:
-    (layout,) = unpack_layouts(code & 0xFF, 0, 1)
-    return FieldLayout(layout.kind, layout.axis, code >> 8)
-
-
-def pack_layouts(layouts: Sequence[FieldLayout]) -> tuple[int, int]:
-    """Each field's (kind, axis) in two int32 compile-time constants."""
-
-    words = [0, 0]
-    for index, layout in enumerate(layouts):
-        if not 0 <= layout.axis < 16:
-            raise ValueError("halo fields have at most sixteen dimensions")
-        code = (layout.axis << 3) | KINDS.index(layout.kind)
-        words[index // 4] |= code << (8 * (index % 4))
-    return words[0], words[1]
-
-
-def unpack_layouts(low: int, high: int, count: int) -> list[FieldLayout]:
-    words = (low, high)
-    result = []
-    for index in range(count):
-        code = (words[index // 4] >> (8 * (index % 4))) & 0xFF
-        result.append(FieldLayout(KINDS[code & 7], code >> 3))
-    return result
+    return FieldLayout(KINDS[code & 7], code >> 3 & 15, code >> 8)
 
 
 @dataclass(frozen=True)
@@ -567,7 +552,6 @@ class _Message:
     rows: dict[str, np.ndarray]
     ring: int  # the sender's slot in the receiver's ring
     stage: int  # its staging slot (non-peer links)
-    passes: int = 1  # accumulate receives: entries of its most listed row
     # Rows within each depth 1 .. levels (HaloPlan.levels_of), by kind.
     levels: dict[str, np.ndarray] = field(default_factory=dict)
 
@@ -590,7 +574,7 @@ class _Message:
 
 def occurrences(rows: np.ndarray) -> np.ndarray:
     """How many earlier entries of ``rows`` hold each entry's row: the pass
-    in which an accumulate adds it."""
+    that adds it (accumulate receives)."""
 
     order = np.argsort(rows, kind="stable")
     ranked = rows[order]
@@ -602,8 +586,8 @@ def occurrences(rows: np.ndarray) -> np.ndarray:
 
 
 def message_capacity(plan: HaloPlan, row_bytes: Mapping[str, int]) -> int:
-    """Bytes of one message slot: the largest message of any pair
-    (:data:`MAX_FIELDS` fields of the widest row, every ghost row)."""
+    """Bytes of one message slot: :data:`SLOT_FIELDS` fields of the widest
+    row with every ghost row, between the pair exchanging most."""
 
     largest = 1
     for a in range(plan.world):
@@ -613,7 +597,7 @@ def message_capacity(plan: HaloPlan, row_bytes: Mapping[str, int]) -> int:
                 largest = max(
                     largest, int(rows[KINDS.index(kind)]) * row_bytes[kind] + 16
                 )
-    return -(-MAX_FIELDS * largest // _HEADER_ALIGN) * _HEADER_ALIGN
+    return -(-SLOT_FIELDS * largest // _HEADER_ALIGN) * _HEADER_ALIGN
 
 
 def window_layout(plan: HaloPlan, capacity: int) -> tuple[int, int]:
@@ -633,9 +617,8 @@ class HaloRuntime:
 
     Construction is collective over ``group``. ``row_bytes[kind]`` bounds the
     bytes of one row of any field of that kind (every element of the field
-    at one index of its decomposed axis). A message slot holds
-    :data:`MAX_FIELDS` such fields with every ghost row (``capacity``), the
-    widest exchange.
+    at one index of its decomposed axis). A message slot (``capacity``) holds
+    :data:`SLOT_FIELDS` such fields with every ghost row.
     """
 
     def __init__(
@@ -787,10 +770,12 @@ class HaloRuntime:
     def _build_tables(self) -> None:
         plan, device = self.plan, self.device
         rank = plan.rank
+        none = np.zeros(0, np.int64)
         rows: list[np.ndarray] = []
-        passes: list[np.ndarray] = []
         cursor = 0
         records: list[list[int]] = []
+        # Where the rows accumulates add into sit in the table, by kind.
+        added: dict[str, list[np.ndarray]] = {}
         self.messages: dict[tuple[str, str], tuple[int, list[_Message]]] = {}
         stages = {"send": 0, "receive": 0}
         for mode in ("mirror", "accumulate"):
@@ -808,53 +793,49 @@ class HaloRuntime:
                         if direction == "send"
                         else plan.ring_slot(peer, rank)
                     )
-                    # Only an owner's rows of one accumulate message repeat.
-                    adds = mode == "accumulate" and direction == "receive"
-                    entries = {
-                        kind: occurrences(values) if adds else np.zeros_like(values)
-                        for kind, values in kinds.items()
-                    }
-                    count = 1 + max(int(e.max(initial=0)) for e in entries.values())
                     levels = plan.levels_of(direction, mode, peer)
                     message = _Message(
-                        peer,
-                        link,
-                        kinds,
-                        ring,
-                        -1 if link == "peer" else stage,
-                        count,
-                        levels,
+                        peer, link, kinds, ring, -1 if link == "peer" else stage, levels
                     )
                     if link != "peer":
                         stage += 1
-                    code = _LINK_CODE[link] | (_REPEATS if count > 1 else 0)
-                    record = [peer, code, ring, message.stage]
                     offsets, counts = [], []
                     for kind in KINDS[: plan.record_kinds]:
-                        values = kinds.get(kind, np.zeros(0, np.int64))
+                        values = kinds.get(kind, none)
                         offsets.append(cursor)
                         counts.append(int(values.size))
                         rows.append(values.astype(np.int64))
-                        passes.append(entries.get(kind, np.zeros(0, np.int64)))
+                        if (mode, direction) == ("accumulate", "receive"):
+                            added.setdefault(kind, []).append(
+                                np.arange(cursor, cursor + values.size)
+                            )
                         cursor += int(values.size)
                     within = [
                         int(n)
                         for kind in KINDS[: plan.record_kinds]
                         for n in levels.get(kind, np.zeros(plan.levels, np.int64))
                     ]
-                    records.append(record + offsets + counts + within)
+                    records.append(
+                        [peer, _LINK_CODE[link], ring, message.stage]
+                        + offsets
+                        + counts
+                        + within
+                    )
                     found.append(message)
                 stages[direction] = max(stages[direction], stage)
                 self.messages[(mode, direction)] = (first, found)
-        table = np.concatenate(rows) if rows else np.zeros(0, np.int64)
+        table = np.concatenate(rows) if rows else none
         if table.size and table.max() >= 2**31:
             raise ValueError("halo rows exceed int32")
         # Every entry's row, then the pass that adds it (halo.cu).
+        turns = np.zeros_like(table)
+        for found in added.values():
+            entries = np.concatenate(found)
+            turns[entries] = occurrences(table[entries])
+        self.passes = 1 + int(turns.max(initial=0))
         self.entries = max(1, table.size)
         self.rows = torch.tensor(
-            np.concatenate((table, np.concatenate(passes)))
-            if table.size
-            else np.zeros(2, np.int64),
+            np.concatenate((table, turns)) if table.size else np.zeros(2, np.int64),
             dtype=torch.int32,
             device=device,
         )
@@ -875,7 +856,8 @@ class HaloRuntime:
             for m in found
             for kind, r in m.rows.items()
         }
-        # The torch path's passes over repeated rows: (rows, entries) of each.
+        # The torch path adds message after message: its passes over the rows
+        # one message repeats, (rows, entries) of each.
         self.repeats = {}
         for m in self.messages[("accumulate", "receive")][1]:
             for kind, r in m.rows.items():
@@ -988,11 +970,74 @@ class HaloRuntime:
         clear: torch.Tensor | None = None,
         clear_layout: FieldLayout | None = None,
     ) -> None:
-        """Exchange ``fields``."""
+        """Exchange ``fields``, in as many launches as they need (none
+        without fields or ``clear``)."""
 
-        arguments = self.exchange_arguments(fields, layouts, mode, clear, clear_layout)
-        if arguments is not None:
+        for arguments in self.calls(fields, layouts, mode, clear, clear_layout):
             self.registry(**arguments)
+
+    def calls(
+        self,
+        fields: Sequence[torch.Tensor],
+        layouts: Sequence[FieldLayout],
+        mode: Literal["mirror", "accumulate"],
+        clear: torch.Tensor | None = None,
+        clear_layout: FieldLayout | None = None,
+    ) -> list[dict[str, Any]]:
+        """The exchange kernel's arguments of each launch of
+        :meth:`exchange` (none on a rank exchanging nothing in ``mode``).
+        The first also zeroes the ghost rows of ``clear``."""
+
+        batches = self.batches(fields, layouts)
+        if not batches and clear is not None:
+            batches = [([], [])]
+        found = []
+        for batch in batches:
+            found.append(self.exchange_arguments(*batch, mode, clear, clear_layout))
+            clear = clear_layout = None
+        return [arguments for arguments in found if arguments is not None]
+
+    def batches(
+        self, fields: Sequence[torch.Tensor], layouts: Sequence[FieldLayout]
+    ) -> list[tuple[list[torch.Tensor], list[FieldLayout]]]:
+        """``fields`` in order, split into exchanges that fit
+        (:meth:`fits`)."""
+
+        found: list[tuple[list[torch.Tensor], list[FieldLayout]]] = []
+        for tensor, layout in zip(fields, layouts, strict=True):
+            if found:
+                held, theirs = found[-1]
+                if self.fits([*held, tensor], [*theirs, layout]):
+                    held.append(tensor)
+                    theirs.append(layout)
+                    continue
+            found.append(([tensor], [layout]))
+        return found
+
+    def fits(
+        self, fields: Sequence[torch.Tensor], layouts: Sequence[FieldLayout]
+    ) -> bool:
+        """Whether one exchange carries ``fields``: at most
+        :data:`MAX_FIELDS`, their largest message within its slot. Every rank
+        decides alike."""
+
+        return (
+            len(fields) <= MAX_FIELDS
+            and self._largest_message(fields, layouts) <= self.capacity
+        )
+
+    def _largest_message(
+        self, fields: Sequence[torch.Tensor], layouts: Sequence[FieldLayout]
+    ) -> int:
+        """Bytes of the largest message between any two ranks exchanging
+        ``fields``."""
+
+        total = np.zeros((self.plan.world, self.plan.world), np.int64)
+        for tensor, layout in zip(fields, layouts, strict=True):
+            view = _View.of(tensor, layout)
+            rows = self.plan.depth_rows(layout.kind, layout.depth)
+            total += _aligned(rows * view.elements(1) * view.size)
+        return int(total.max())
 
     def exchange_arguments(
         self,
@@ -1002,32 +1047,31 @@ class HaloRuntime:
         clear: torch.Tensor | None = None,
         clear_layout: FieldLayout | None = None,
     ) -> dict[str, Any] | None:
-        """The exchange kernel's arguments for :meth:`exchange`, validated
+        """The exchange kernel's arguments of one launch, validated
         (``None``: this rank exchanges nothing in ``mode``). An accumulate
         of no fields only zeroes the ghost rows of ``clear``."""
-        if not fields and not (
-            not fields and clear is not None and mode == "accumulate"
-        ):
+
+        if mode not in ("mirror", "accumulate"):
+            raise ValueError("halo exchange mode must be 'mirror' or 'accumulate'")
+        if clear is not None and mode != "accumulate":
+            raise ValueError("clear applies to accumulate exchanges")
+        if not fields and clear is None:
             raise ValueError(
                 "a halo exchange needs fields or an accumulate clear field"
             )
-        if mode not in ("mirror", "accumulate"):
-            raise ValueError("halo exchange mode must be 'mirror' or 'accumulate'")
         if len(fields) > MAX_FIELDS:
             raise ValueError(f"a halo exchange carries at most {MAX_FIELDS} fields")
-        if clear is not None and mode != "accumulate":
-            raise ValueError("clear applies to accumulate exchanges")
         for tensor, layout in zip(fields, layouts, strict=True):
             self._check(tensor, layout, mode)
             if layout.depth and mode != "mirror":
                 raise ValueError("accumulate exchanges carry every ghost row")
         if clear is not None:
             self._check(clear, clear_layout, mode, clearing=True)
+        self._check_capacity(fields, layouts)
         if not (
             self.messages[(mode, "send")][1] or self.messages[(mode, "receive")][1]
         ):
             return None
-        self._check_capacity(fields, layouts, mode)
         if self.registry is None:
             raise RuntimeError(
                 "this halo has no exchange kernel; attach one with "
@@ -1054,45 +1098,37 @@ class HaloRuntime:
             nf=len(fields),
             accumulate=mode == "accumulate",
             has_clear=clear is not None,
-            clear_layout=0 if clear_layout is None else pack_layouts([clear_layout])[0],
+            clear_layout=0 if clear_layout is None else layout_code(clear_layout),
         )
 
     def _check_capacity(
-        self,
-        fields: Sequence[torch.Tensor],
-        layouts: Sequence[FieldLayout],
-        mode: str,
+        self, fields: Sequence[torch.Tensor], layouts: Sequence[FieldLayout]
     ) -> None:
-        """Reject an exchange whose message outgrows its slot: kernels store
-        messages by raw address, so a larger one would overwrite the next
-        slot or run past the allocation."""
+        """Reject an exchange with a message outgrowing its slot: kernels
+        store messages by raw address, so a larger one would overwrite the
+        next slot or run past the allocation."""
 
         views = [_View.of(t, layout) for t, layout in zip(fields, layouts)]
-        for direction in ("send", "receive"):
-            for message in self.messages[(mode, direction)][1]:
-                for index_i, v in enumerate(views):
-                    elems = v.elements(message.count(v.kind, v.depth))
-                    if elems >= 2**32:
-                        raise ValueError(
-                            f"halo message field {index_i} ({v.kind}) carries "
-                            f"{elems} elements, exceeding the uint32 CUDA "
-                            "addressing limit"
-                        )
-                nbytes = message.nbytes(views)
-                if nbytes <= self.capacity:
-                    continue
-                widths = {
-                    f"{v.kind} field {i}": v.outer * v.inner * v.size
-                    for i, v in enumerate(views)
-                }
-                towards = "to" if direction == "send" else "from"
+        for index, view in enumerate(views):
+            rows = int(self.plan.depth_rows(view.kind, view.depth).max())
+            if view.elements(rows) >= 2**32:
                 raise ValueError(
-                    f"halo message {towards} rank "
-                    f"{message.peer} holds {nbytes} bytes, more than the "
-                    f"{self.capacity}-byte slot sized at startup for rows of at "
-                    f"most {self.row_bytes} bytes (these fields' rows: {widths} "
-                    "bytes); exchange fewer or narrower fields per call"
+                    f"halo message field {index} ({view.kind}) carries "
+                    f"{view.elements(rows)} elements, exceeding the uint32 CUDA "
+                    "addressing limit"
                 )
+        nbytes = self._largest_message(fields, layouts)
+        if nbytes > self.capacity:
+            widths = {
+                f"{v.kind} field {i}": v.elements(1) * v.size
+                for i, v in enumerate(views)
+            }
+            raise ValueError(
+                f"a halo message holds {nbytes} bytes, more than the "
+                f"{self.capacity}-byte slot sized at startup for rows of at "
+                f"most {self.row_bytes} bytes (these fields' rows: {widths} "
+                "bytes); exchange fewer or narrower fields per call"
+            )
 
     def _check(
         self,
@@ -1122,6 +1158,7 @@ __all__ = [
     "KINDS",
     "LINKS",
     "MAX_FIELDS",
+    "SLOT_FIELDS",
     "FieldLayout",
     "HaloPlan",
     "HaloRuntime",
@@ -1134,8 +1171,6 @@ __all__ = [
     "ghost_rows",
     "layout_code",
     "occurrences",
-    "pack_layouts",
     "partition_layouts",
     "read_depth",
-    "unpack_layouts",
 ]

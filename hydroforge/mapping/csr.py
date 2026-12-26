@@ -396,6 +396,36 @@ def _index_vector(values: Any, label: str) -> np.ndarray:
     return canonical_ids(values, label=label)
 
 
+def validate_csr_components(
+    data: np.ndarray,
+    indices: np.ndarray,
+    indptr: np.ndarray,
+    shape: tuple[int, int],
+) -> None:
+    """Reject arrays the compiled kernels, which index unchecked, cannot take."""
+
+    for name, component in (
+        ("sparse_data", data),
+        ("sparse_indices", indices),
+        ("sparse_indptr", indptr),
+    ):
+        if not isinstance(component, np.ndarray) or component.ndim != 1:
+            raise ValueError(f"{name} must be a one-dimensional array")
+        if np.ma.isMaskedArray(component) and np.any(np.ma.getmaskarray(component)):
+            raise ValueError(f"{name} contains missing values")
+    for name, component in (("sparse_indices", indices), ("sparse_indptr", indptr)):
+        if component.dtype not in {np.dtype(np.int32), np.dtype(np.int64)}:
+            raise ValueError(f"{name} must use signed int32 or int64 storage")
+    if indices.size != data.size:
+        raise ValueError("sparse_indices must match sparse_data size")
+    if indptr.shape != (shape[0] + 1,):
+        raise ValueError(f"sparse_indptr must have shape ({shape[0] + 1},)")
+    if indptr[0] != 0 or indptr[-1] != data.size or np.any(indptr[1:] < indptr[:-1]):
+        raise ValueError("sparse_indptr is not a valid CSR row pointer")
+    if indices.size and (indices.min() < 0 or indices.max() >= shape[1]):
+        raise ValueError("sparse_indices fall outside matrix_shape")
+
+
 class CSRMatrix:
     """Lightweight, canonical-aware CSR sparse matrix with optional immutability."""
 
@@ -416,9 +446,12 @@ class CSRMatrix:
             self.data = np.array(arg1.data, dtype=resolved_dtype, copy=copy_flag)
             self.indices = np.array(arg1.indices, dtype=np.int64, copy=copy_flag)
             self.indptr = np.array(arg1.indptr, dtype=np.int64, copy=copy_flag)
-            self._shape = (
-                arg1.shape if shape is None else (int(shape[0]), int(shape[1]))
-            )
+            self._shape = arg1.shape
+            if shape is not None:
+                self._shape = (int(shape[0]), int(shape[1]))
+                validate_csr_components(
+                    self.data, self.indices, self.indptr, self._shape
+                )
             return
 
         if isinstance(arg1, tuple) and len(arg1) == 3:
@@ -453,6 +486,7 @@ class CSRMatrix:
             n_rows, n_cols = int(shape[0]), int(shape[1])
             if n_rows < 0 or n_cols < 0:
                 raise ValueError("CSRMatrix shape must be nonnegative")
+            validate_csr_components(data_arr, indices_arr, indptr_arr, (n_rows, n_cols))
             self.data = np.ascontiguousarray(data_arr)
             self.indices = np.ascontiguousarray(indices_arr)
             self.indptr = np.ascontiguousarray(indptr_arr)

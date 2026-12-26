@@ -11,6 +11,7 @@ from __future__ import annotations
 from datetime import timedelta
 from typing import Annotated, Literal, Self, cast
 
+import cftime
 from pydantic import AfterValidator, Field, PrivateAttr, model_validator
 
 from hydroforge.core.time import (
@@ -478,6 +479,15 @@ class SimulationSchedule(HydroForgeModel):
         """Return the main-step index that starts exactly at ``start``."""
         require_date(start, label="model current_time")
         require_calendar(start, self.calendar, label="model current_time")
+        if type(start) is not type(self.start):
+            # One instant may be spelled as datetime or cftime.
+            label = "model current_time"
+            _calendar, dates, _defaulted = normalize_calendar_dates(
+                {label: start, "schedule start": self.start},
+                calendar=self.calendar,
+                preserve_cftime_declaration=isinstance(self.start, cftime.datetime),
+            )
+            start = dates[label]
         if type(start) is not type(self.start):
             raise TypeError(
                 "model current_time and schedule must use the same datetime "

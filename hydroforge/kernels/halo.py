@@ -190,8 +190,10 @@ def _nccl_step(runtime: HaloRuntime, sends, receives):
 
 
 @cache
-def _resident_mirror_blocks(device_index: int) -> int:
-    """Conservative co-resident CTA cap for fused ``halo_mirror`` launches."""
+def _resident_blocks(device_index: int) -> int:
+    """Blocks of a launch certainly resident together, one per streaming
+    multiprocessor: the receives of a fused ``halo_exchange`` wait for peers
+    whose receives wait for its sends."""
 
     return int(torch.cuda.get_device_properties(device_index).multi_processor_count)
 
@@ -232,77 +234,57 @@ def cuda_steps(runtime: HaloRuntime, arguments: Mapping[str, Any]) -> list[Any]:
 
     send_first, sends = runtime.messages[(mode, "send")]
     receive_first, receives = runtime.messages[(mode, "receive")]
-    steps: list[Any] = []
+    if not views:
+        receives = []  # only the ghost rows of clear are zeroed
+    # Owners add their peers' contributions pass after pass.
+    passes = runtime.passes if mode == "accumulate" else 1
 
     def grid(messages, extra=None) -> int:
         return max([1, *(_blocks(m, views, extra) for m in messages)])
 
+    def launch(kernel: str, width: int, height: int, *controls: int) -> CudaLaunch:
+        return CudaLaunch(
+            f"{kernel}<{flag}>",
+            (width, height),
+            _THREADS,
+            (fields, ring, *map(int32, controls)),
+        )
+
+    def receive(step: int) -> CudaLaunch:
+        return launch(
+            "halo_receive",
+            grid(receives),
+            len(receives),
+            receive_first,
+            step,
+            int(step == passes - 1),
+        )
+
     remote = staged("send") or staged("receive")
-    if mode == "mirror" and not remote and sends and receives:
-        mirror_x = grid([*sends, *receives])
-        mirror_y = len(sends) + len(receives)
-        device_index = (
-            torch.cuda.current_device()
-            if runtime.device.index is None
-            else runtime.device.index
-        )
-        if mirror_x * mirror_y <= _resident_mirror_blocks(device_index):
-            steps.append(
-                CudaLaunch(
-                    "halo_mirror",
-                    (mirror_x, mirror_y),
-                    _THREADS,
-                    (
-                        fields,
-                        ring,
-                        int32(send_first),
-                        int32(len(sends)),
-                        int32(receive_first),
-                    ),
-                )
+    if sends and receives and not remote:
+        width = max(grid(sends, clear), grid(receives))
+        height = len(sends) + len(receives)
+        index = runtime.device.index
+        if index is None:
+            index = torch.cuda.current_device()
+        if width * height <= _resident_blocks(index):
+            fused = launch(
+                "halo_exchange",
+                width,
+                height,
+                send_first,
+                len(sends),
+                receive_first,
+                int(passes == 1),
             )
-            return steps
+            return [fused, *(receive(step) for step in range(1, passes))]
+    steps: list[Any] = []
     if sends:
-        steps.append(
-            CudaLaunch(
-                f"halo_send<{flag}>",
-                (grid(sends, clear), len(sends)),
-                _THREADS,
-                (fields, ring, int32(send_first)),
-            )
-        )
+        steps.append(launch("halo_send", grid(sends, clear), len(sends), send_first))
     if remote:
         steps.append(_nccl_step(runtime, staged("send"), staged("receive")))
-    if not views:
-        return steps  # zeroing the ghost rows of clear only: no receive
-    if receives and mode == "mirror":
-        steps.append(
-            CudaLaunch(
-                "halo_receive<false>",
-                (grid(receives), len(receives)),
-                _THREADS,
-                (fields, ring, int32(receive_first), int32(0), int32(1)),
-            )
-        )
-    elif receives:
-        # Owners add their peers' contributions in ascending peer order, a
-        # message whose rows repeat in one pass per entry of a row.
-        for index, message in enumerate(receives):
-            for step in range(message.passes):
-                steps.append(
-                    CudaLaunch(
-                        "halo_receive<true>",
-                        (grid([message]), 1),
-                        _THREADS,
-                        (
-                            fields,
-                            ring,
-                            int32(receive_first + index),
-                            int32(step),
-                            int32(int(step == message.passes - 1)),
-                        ),
-                    )
-                )
+    if receives:
+        steps.extend(receive(step) for step in range(passes))
     return steps
 
 

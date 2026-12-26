@@ -47,16 +47,18 @@ import torch
 import hydroforge.parallel
 from hydroforge.compiler.partition import bare
 from hydroforge.contracts.slab import INTERIOR
+from hydroforge.core.arrays import sorted_unique
 from hydroforge.core.errors import SubstepCompileError
 from hydroforge.core.identity import digest63
 from hydroforge.execution.channel import StepEvent
 from hydroforge.execution.context import managed_step_active
 from hydroforge.execution.session import ModelRuntime
 from hydroforge.kernels.calls import recording_sink
+from hydroforge.kernels.codegen.types import element
 from hydroforge.kernels.cuda import CudaKernel, CudaSource
 from hydroforge.kernels.registry import BackendRegistry
 from hydroforge.kernels.spec import KernelSpec, constant
-from hydroforge.parallel.halo import MAX_FIELDS, FieldLayout, occurrences
+from hydroforge.parallel.halo import SLOT_FIELDS, FieldLayout, occurrences
 
 _LAYOUT = FieldLayout("key", 0)
 _GATHER_BYTES = 1 << 21  # per rank and round of a plan's host-table gather
@@ -283,6 +285,19 @@ def _gathered(runtime: Any, value: Any) -> list[Any]:
     return [pickle.loads(part) for part in parts]
 
 
+def _storage(tensor: torch.Tensor) -> tuple[Any, ...]:
+    """What a bound kernel or captured graph holds of ``tensor``: ``set_`` and
+    ``.data`` move the same tensor object to other memory."""
+
+    return tensor.device, tensor.dtype, tensor.data_ptr(), tensor.stride()
+
+
+def _entries(weights: torch.Tensor, entries: np.ndarray) -> torch.Tensor:
+    """``entries`` of a table in host memory."""
+
+    return weights.detach().cpu().index_select(0, torch.from_numpy(entries))
+
+
 @dataclass(slots=True)
 class _Exchange:
     source: torch.Tensor
@@ -308,6 +323,8 @@ class _Exchange:
     csr_launch: Any = None
     # Host weights: device buffer(s) a captured graph reads.
     weighted: tuple[torch.Tensor, ...] | None = None
+    # Device weights: the memory launches and a captured graph read.
+    bound: tuple[Any, ...] | None = None
     graph: Any = None
     owner: Any = None  # the executor that holds ``graph``
     table_digest: bytes = b""  # of the ID tables the plan was built from
@@ -336,27 +353,29 @@ class _Exchange:
         )
         return self.csr_binder.bind(_csr_registry(), args).compile()
 
+    def moved(self, weights: torch.Tensor) -> bool:
+        """Whether device ``weights`` are not the memory bound last."""
+
+        return weights is not self.weights or _storage(weights) != self.bound
+
     def reweigh(self, weights: torch.Tensor) -> None:
         """Take a new weight table of the same links (a local re-slice)."""
 
         device, dtype = self.source.device, self.source.dtype
+        moved = self.moved(weights)
+        self.bound = _storage(weights)
         if self.csr_binder is not None:
             if self.csr_pack is None:
                 self.weights = weights
                 return
             if weights.device == device:
-                if (
-                    self.weighted is not None
-                    or weights is not self.weights
-                    or self.csr_launch is None
-                ):
+                if self.weighted is not None or moved or self.csr_launch is None:
                     self.drop_graph()
                     self.weights, self.weighted = weights, None
                     self.csr_launch = self._bind_csr(weights, use_entries=1)
                 return
-            host = weights.detach().cpu().numpy()
             assert self.csr_entries_host is not None
-            values = torch.as_tensor(host[self.csr_entries_host])
+            values = _entries(weights, self.csr_entries_host)
             if self.weighted is None:
                 self.drop_graph()
                 buf = values.to(device=device, dtype=dtype)
@@ -368,12 +387,11 @@ class _Exchange:
             return
 
         if weights.device == device:
-            if self.weighted is not None or weights is not self.weights:
+            if self.weighted is not None or moved:
                 self.drop_graph()
             self.weights, self.weighted = weights, None
             return
-        host = weights.detach().cpu().numpy()
-        slices = [torch.as_tensor(host[idx]) for idx in self.pass_entries]
+        slices = [_entries(weights, entries) for entries in self.pass_entries]
         if self.weighted is None:
             self.drop_graph()
             self.weighted = tuple(
@@ -405,7 +423,7 @@ class _Exchange:
         if self.csr_binder is not None and self.csr_pack is None:
             return False  # no local links: the graph reads no weights
         if weights.device == self.source.device:
-            return self.weighted is not None or weights is not self.weights
+            return self.weighted is not None or self.moved(weights)
         return self.weighted is None
 
     def drop_graph(self) -> None:
@@ -535,7 +553,7 @@ def _build(
     device = source.tensor.device
     needed, slot = np.unique(from_ids, return_inverse=True)
     slot = slot.reshape(-1)
-    linked_ids = np.unique(to_ids)
+    linked_ids = sorted_unique(to_ids)
     # The source points this rank owns that a link needs, in needed order.
     have = _positions(needed, source.ids)
     holding = np.flatnonzero(have >= 0)
@@ -550,7 +568,10 @@ def _build(
     take[take] = target.ids[order][place[take]] == to_ids[take]
     entries = np.flatnonzero(take)
     rows = target.rows[order][place[take]]
-    ghosts = np.setdiff1d(np.unique(slot[entries]), owned_needed)
+    remote = np.zeros(needed.size, dtype=bool)
+    remote[slot[entries]] = True
+    remote[owned_needed] = False
+    ghosts = np.flatnonzero(remote)
     everyone = _gathered(
         runtime, (owned_needed, mine[mine >= 0], ghosts, prepared.digest)
     )
@@ -586,9 +607,9 @@ def _build(
             )
             for item in everyone
         ]
-        # One field per message: a slot of MAX_FIELDS rows of this width
+        # One field per message: a slot of SLOT_FIELDS rows of this width
         # holds every row of it.
-        width = -(-channels * source.tensor.element_size() // MAX_FIELDS)
+        width = -(-channels * source.tensor.element_size() // SLOT_FIELDS)
         halo = attach(
             HaloRuntime(
                 HaloPlan(runtime.plan.spatial_rank, {"key": layouts}),
@@ -641,7 +662,7 @@ def _build(
         if rows.size:
             passes = ((as_device(rows), as_device(slots), as_device(entries)),)
             pass_entries = (entries,)
-        linked_d = as_device(np.unique(rows))
+        linked_d = as_device(sorted_unique(rows))
     else:
         # On accelerators repeated indices can race. Keep each pass unique.
         turns = occurrences(rows) if rows.size else np.zeros(0, np.int64)
@@ -659,7 +680,7 @@ def _build(
                 for g in groups
             )
             pass_entries = tuple(entries[g] for g in groups)
-        linked_d = as_device(np.unique(rows))
+        linked_d = as_device(sorted_unique(rows))
 
     exchange = _Exchange(
         source.tensor,
@@ -760,6 +781,16 @@ def exchange_(
         raise ValueError(
             "exchange link tables must be one-dimensional and equal in length"
         )
+    if weights.is_complex() or weights.dtype is torch.bool:
+        raise ValueError(f"exchange weights must be real numbers, not {weights.dtype}")
+    if weights.layout is not torch.strided:
+        raise ValueError(f"exchange weights must be dense, not {weights.layout}")
+    if runtime.plan.backend.name == "cuda" and weights.device == source.device:
+        element(weights.dtype, "cuda")  # raises for a type kernels cannot read
+        if not weights.is_contiguous():
+            raise ValueError("exchange weights on the model device must be contiguous")
+        if weights.is_neg():  # kernels read the memory, not PyTorch's sign flag
+            raise ValueError("exchange weights must not be a lazily negated view")
     executor = runtime.execution.executor
     exchange = runtime.remaps.get(port)
     level = _REBUILD
@@ -801,9 +832,7 @@ def exchange_(
     else:
         if agreed == _RECAPTURE:
             exchange.drop_graph()
-        if exchange.weights is not weights or (
-            not static and weights.device != source.device
-        ):
+        if exchange.moved(weights) or (not static and weights.device != source.device):
             exchange.reweigh(weights)
     exchange.run(executor)
 

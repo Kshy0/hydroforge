@@ -15,6 +15,10 @@ A variable with a simple ``mean`` records its inner ``mean`` window in the
 same output slot: both are the weighted mean of the open inner window, whose
 accumulated sample weight is carried once as a scalar control across all
 variables.
+
+A float32 mean or sum also keeps what rounding took from it (``..._carry``),
+because the increments of many samples fall below the resolution of the running
+value: at 300 K, a 1 K anomaly is lost after 65,000 samples.
 """
 
 from __future__ import annotations
@@ -35,6 +39,10 @@ if TYPE_CHECKING:
 
 INDEX_DTYPE = torch.int64
 COUNT_DTYPE = torch.int32
+
+
+def _compensated(reduction: Reduction, dtype: torch.dtype) -> bool:
+    return dtype == torch.float32 and reduction in {Reduction.MEAN, Reduction.SUM}
 
 
 class StorageInitialization(StrEnum):
@@ -72,6 +80,7 @@ class OperationSlots:
 
     output: str
     aux: str | None
+    carry: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -79,6 +88,7 @@ class InnerSlots:
     """The recorded state of one inner window reduction."""
 
     state: str
+    carry: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -100,6 +110,10 @@ class StoragePlan:
         return f"{variable}_{inner.value}_inner_state"
 
     @staticmethod
+    def carry(state: str) -> str:
+        return f"{state}_carry"
+
+    @staticmethod
     def scatter_buffer(name: str) -> str:
         return f"__scatter_buf_{name}"
 
@@ -109,11 +123,13 @@ class StoragePlan:
 
     @classmethod
     def operation_slots(
-        cls, variable: str, operation: StatisticOperation
+        cls, variable: str, operation: StatisticOperation, dtype: torch.dtype
     ) -> OperationSlots:
+        output = cls.output(variable, operation.spelling)
         return OperationSlots(
-            cls.output(variable, operation.spelling),
+            output,
             cls.aux(variable, operation.spelling) if operation.stores_index else None,
+            cls.carry(output) if _compensated(operation.outer, dtype) else None,
         )
 
     @classmethod
@@ -121,23 +137,38 @@ class StoragePlan:
         cls,
         variable: str,
         inner: Reduction,
-        operations: Iterable[StatisticOperation] = (),
+        operations: Iterable[StatisticOperation],
+        dtype: torch.dtype,
     ) -> InnerSlots:
         """The recorded state of ``inner``; ``operations`` are the variable's
-        own, whose simple ``mean`` already records an inner ``mean``."""
+        own, one of which may already record that reduction of the window as
+        its result (:func:`records_inner`)."""
 
-        if inner is Reduction.MEAN and any(
-            operation.inner is None and operation.outer is Reduction.MEAN
-            for operation in operations
-        ):
-            return InnerSlots(cls.output(variable, Reduction.MEAN.value))
-        return InnerSlots(cls.inner_state(variable, inner))
+        state = cls.inner_state(variable, inner)
+        for operation in operations:
+            if records_inner(operation, inner):
+                state = cls.output(variable, operation.spelling)
+        return InnerSlots(
+            state, cls.carry(state) if _compensated(inner, dtype) else None
+        )
 
     def owned_by(self, owners: Iterable[str]) -> tuple[str, ...]:
         """Names of the slots of ``owners``, in allocation order."""
 
         owners = frozenset(owners)
         return tuple(name for name, slot in self.slots.items() if slot.owner in owners)
+
+
+def records_inner(operation: StatisticOperation, inner: Reduction) -> bool:
+    """Whether the simple ``operation`` stores what an inner ``inner`` records:
+    ``max`` holds the inner maxima ``max_max`` or ``mean_max`` fold."""
+
+    return (
+        operation.inner is None
+        and operation.outer is inner
+        and operation.k == 1
+        and not operation.stores_index
+    )
 
 
 def variable_slots(
@@ -152,7 +183,7 @@ def variable_slots(
     slots: dict[str, StorageSlot] = {}
 
     def add(name, slot_shape, slot_dtype, initialization, output=False) -> None:
-        # A shared inner mean may name a simple mean's output first.
+        # A shared inner state may name a simple operation's output first.
         if name not in slots or output and not slots[name].output:
             slots[name] = StorageSlot(
                 name, variable, slot_shape, slot_dtype, initialization, output
@@ -162,7 +193,9 @@ def variable_slots(
     for operation in operations:
         operation_shape = shape + (operation.k,) if operation.k > 1 else shape
         initialization = storage_initialization(operation.outer)
-        names = StoragePlan.operation_slots(variable, operation)
+        names = StoragePlan.operation_slots(variable, operation, dtype)
+        if names.carry is not None:
+            add(names.carry, shape, dtype, zero)
         if operation.stores_index:
             add(names.output, operation_shape, INDEX_DTYPE, zero, output=True)
             add(names.aux, operation_shape, dtype, initialization)
@@ -172,8 +205,10 @@ def variable_slots(
             continue
         # A ``last`` inner state records the last sampled value for a window
         # closed by a step that collects no output.
-        inner = StoragePlan.inner_slots(variable, operation.inner, operations)
+        inner = StoragePlan.inner_slots(variable, operation.inner, operations, dtype)
         add(inner.state, shape, dtype, storage_initialization(operation.inner))
+        if inner.carry is not None:
+            add(inner.carry, shape, dtype, zero)
     return tuple(slots.values())
 
 

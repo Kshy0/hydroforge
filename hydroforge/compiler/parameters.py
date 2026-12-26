@@ -15,7 +15,11 @@ import cftime
 import torch
 
 from hydroforge.compiler.fields import FieldEntry, FieldPlan
-from hydroforge.compiler.partition import coordinate_identity, coordinate_index
+from hydroforge.compiler.partition import (
+    coordinate_identity,
+    coordinate_index,
+    leading_dimension,
+)
 from hydroforge.compiler.selection import Selection
 from hydroforge.contracts.fields import concrete_tensor_dtype
 from hydroforge.contracts.parameters import ParameterChange, validate_parameter_scalar
@@ -91,12 +95,18 @@ def _id_field(
         raise ValueError(
             f"parameter target ID field {id_name!r} must be one-dimensional"
         )
+    if tensor.dim_coords is None:
+        # Without a coordinate, the declared dimension names the axis.
+        dimension = leading_dimension(tensor.shape)
+        id_dimension = leading_dimension(id_tensor.shape)
+        if dimension != id_dimension:
+            raise ValueError(
+                f"parameter target ID field {id_name!r} lies on dimension "
+                f"{id_dimension!r}, not on {dimension!r} as {change.variable!r}"
+            )
+        return id_field
     index = coordinate_index(names.values())
-    coordinate = (
-        None
-        if tensor.dim_coords is None
-        else coordinate_identity(tensor.dim_coords, index=index)
-    )
+    coordinate = coordinate_identity(tensor.dim_coords, index=index)
     id_coordinate = (
         id_field.qualified
         if id_tensor.is_coordinate

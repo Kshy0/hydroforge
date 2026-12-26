@@ -30,6 +30,9 @@ def write_model_manifest(
     options: Mapping[str, Any],
     options_specialization: Iterable[tuple[str, str, Any]],
     metal_emulation: str = "native",
+    output_sink: str = "netcdf",
+    netcdf_layout: str = "per_variable",
+    checkpoint_format: str = "netcdf",
 ) -> None:
     """Write the fully resolved structural and physical model identity."""
 
@@ -51,6 +54,12 @@ def write_model_manifest(
     }
     if metal_emulation != "native":
         payload["metal_emulation"] = metal_emulation
+    if output_sink != "netcdf":
+        payload["output_sink"] = output_sink
+    if output_sink == "netcdf" and netcdf_layout != "per_variable":
+        payload["netcdf_layout"] = netcdf_layout
+    if checkpoint_format != "netcdf":
+        payload["checkpoint_format"] = checkpoint_format
     atomic_write_text(
         directory / "model_manifest.json",
         json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True) + "\n",

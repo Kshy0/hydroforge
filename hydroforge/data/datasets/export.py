@@ -30,14 +30,21 @@ import torch
 from pydantic import AfterValidator, BeforeValidator, Field, InstanceOf, validate_call
 from tqdm import tqdm
 
-from hydroforge.core.arrays import canonical_float64, canonical_floating_array
+from hydroforge.core.arrays import (
+    canonical_float64,
+    canonical_floating_array,
+    has_duplicates,
+)
 from hydroforge.core.errors import cleanup_on_exit
+from hydroforge.core.events import NullEventSink
 from hydroforge.core.naming import sanitize_symbol, validate_netcdf_name
 from hydroforge.core.time import utc_offset_label
 from hydroforge.core.validation import HydroForgeModel
 from hydroforge.data.datasets.base import ForcingDataset, TorchDevice
 from hydroforge.data.datasets.exported import ExportedDataset
 from hydroforge.data.datasets.space import GridSpace
+from hydroforge.io.adios2.options import Adios2Options
+from hydroforge.io.adios2.writer import Adios2OutputWriter
 from hydroforge.io.netcdf.encoding import COMPLETE_DATA_ATTR
 from hydroforge.io.netcdf.options import (
     NetCDFOptions,
@@ -46,6 +53,7 @@ from hydroforge.io.netcdf.options import (
     prepare_netcdf_variable_options,
 )
 from hydroforge.io.netcdf.write import atomic_netcdf_dataset
+from hydroforge.io.rank_output.pipeline import StreamingOutputPipeline
 from hydroforge.io.rank_output.schema import (
     COMMITTED_STEPS_ATTR,
     POINT_DIM,
@@ -55,6 +63,8 @@ from hydroforge.io.rank_output.schema import (
     rank_file_name,
     write_point_coordinate,
 )
+from hydroforge.io.zarr.options import ZarrOptions
+from hydroforge.io.zarr.writer import ZarrOutputWriter
 from hydroforge.mapping.aggregation import build_cama_mapping
 from hydroforge.mapping.table import normalize_target_weights
 from hydroforge.parallel.distributed import is_rank_zero
@@ -319,6 +329,160 @@ def export_climatology(
     return out_path
 
 
+def _target_weights(
+    mapping: torch.Tensor, device: torch.device, *, normalized: bool, targets: int
+) -> torch.Tensor:
+    """The float64 mapping weights, each target row summing to one if ``normalized``."""
+
+    weights = _float64_weights(mapping, device)
+    if not normalized:
+        return weights
+    indices = weights.indices()
+    values = normalize_target_weights(
+        indices[0].cpu().numpy(), weights.values().cpu().numpy(), targets
+    )
+    return torch.sparse_coo_tensor(
+        indices,
+        torch.from_numpy(values).to(device),
+        weights.size(),
+        dtype=torch.float64,
+        device=device,
+    ).coalesce()
+
+
+def _export_catchment_streams(
+    *,
+    dataset: ForcingDataset,
+    mapping: torch.Tensor,
+    out_dir: Path,
+    var_name: str,
+    filename: str | Mapping[str, str] | None,
+    dtype: Literal["float32", "float64"],
+    normalized: bool,
+    device: torch.device,
+    split_by_year: bool,
+    units: str | Mapping[str, str],
+    description: str | Mapping[str, str] | None,
+    storage: Literal["zarr", "adios2"],
+    open_writer: Callable[..., StreamingOutputPipeline],
+) -> Path | list[Path]:
+    """Write mapped catchment forcing as the rank-0 outputs of a model.
+
+    One store holds every variable, so a ``filename`` per variable does not
+    apply.
+    """
+
+    if filename is not None:
+        raise ValueError(
+            f"filename applies to format='netcdf' only; got format={storage!r}"
+        )
+    catchment_ids = dataset._require_mapping(mapping, caller="export")
+    declared = _declared_names(dataset, var_name)
+    if declared is not None:
+        _metadata(units, label="units", names=declared, default=lambda _: "")
+        _metadata(description, label="description", names=declared, default=str)
+    torch_dtype = torch.float32 if dtype == "float32" else torch.float64
+    out_dir.mkdir(parents=True, exist_ok=True)
+    writer: StreamingOutputPipeline | None = None
+    years: dict[int | None, None] = {}
+    progress = tqdm(total=dataset.num_main_source_steps, desc="Exporting", unit="step")
+    with cleanup_on_exit(
+        "export",
+        (progress.close, lambda: writer is not None and writer.close()),
+    ):
+        chunks = iter(_main_blocks(dataset))
+        first = next(chunks)
+        names = tuple(_named_blocks(first[1], var_name))
+        _validate_names(names)
+        aggregation = getattr(dataset, "time_aggregation", None)
+        methods = (
+            dict(aggregation)
+            if isinstance(aggregation, Mapping)
+            else dict.fromkeys(names, aggregation)
+        )
+        descriptions = _metadata(
+            description,
+            label="description",
+            names=names,
+            default=lambda name: (
+                f"Catchment-aggregated {name} ({methods[name]})"
+                if methods[name] is not None
+                else f"Catchment-aggregated {name}"
+            ),
+        )
+        units_by_name = _metadata(
+            units, label="units", names=names, default=lambda _: ""
+        )
+        weights = _target_weights(
+            mapping, device, normalized=normalized, targets=catchment_ids.size
+        )
+        writer = open_writer(
+            metadata={
+                name: {
+                    "actual_shape": (catchment_ids.size,),
+                    "tensor_shape": (_COORDINATE,),
+                    "dim_coords": _COORDINATE,
+                    "output_coord": _COORDINATE,
+                    "dtype": torch_dtype,
+                    "k": 1,
+                    "full_output": False,
+                    "batched": False,
+                    "description": descriptions[name],
+                    "units": units_by_name[name],
+                    "time_aggregation": methods[name],
+                }
+                for name in names
+            },
+            coordinates={_COORDINATE: catchment_ids},
+            static_vars={},
+            output_dir=out_dir,
+            rank=0,
+            world_size=1,
+            ensemble_size=1,
+            ensemble_member_ids=None,
+            calendar=dataset.simulation_schedule.calendar,
+            num_workers=0,
+            output_split_by_year=split_by_year,
+            max_pending_steps=8,
+            save_precision=torch_dtype,
+            device=torch.device("cpu"),
+            event_sink=NullEventSink(),
+            utc_offset=utc_offset_label(dataset.simulation_schedule.utc_offset),
+        )
+        writer.start()
+        for chunk, read in chain(iter((first,)), chunks):
+            blocks = _named_blocks(read, var_name)
+            if set(blocks) != set(names):
+                raise ValueError("export source output names changed between chunks")
+            mapped = {
+                name: torch.from_numpy(
+                    canonical_floating_array(
+                        torch.sparse.mm(
+                            weights,
+                            torch.as_tensor(
+                                np.ascontiguousarray(block, dtype=np.float64),
+                                device=device,
+                            ).T,
+                        )
+                        .T.contiguous()
+                        .cpu()
+                        .numpy(),
+                        dtype=dtype,
+                        label=f"aggregated variable {name!r} at chunk {chunk.index}",
+                    )
+                )
+                for name, block in blocks.items()
+            }
+            for row, time in enumerate(chunk.source_times()):
+                writer.append(
+                    time, {name: values[row] for name, values in mapped.items()}
+                )
+                years[time.year if split_by_year else None] = None
+            progress.update(chunk.length)
+    stores = [out_dir / rank_file_name("", 0, year, storage=storage) for year in years]
+    return stores if split_by_year else stores[0]
+
+
 @_EXPORT
 def export_catchment_data(
     dataset: InstanceOf[ForcingDataset],
@@ -328,7 +492,10 @@ def export_catchment_data(
     var_name: _SafeName = "var",
     filename: _SafeName | Mapping[str, _SafeName] | None = None,
     dtype: Literal["float32", "float64"] = "float32",
+    format: Literal["netcdf", "zarr", "adios2"] = "netcdf",
     netcdf_options: NetCDFOptions = Field(default_factory=default_netcdf_options),
+    zarr_options: ZarrOptions = Field(default_factory=ZarrOptions),
+    adios2_options: Adios2Options = Field(default_factory=Adios2Options),
     normalized: bool = False,
     device: TorchDevice = torch.device("cpu"),
     split_by_year: bool = False,
@@ -342,7 +509,31 @@ def export_catchment_data(
     per output; a ``time_aggregation`` mapping writes one file set per
     aggregation.  ``normalized`` scales each target's weights to sum to one.
     Use a CUDA ``device`` for the sparse products of large mappings.
+
+    ``format="zarr"`` and ``"adios2"`` write every output of the same layout
+    into one ``rank_0[_{year}].zarr`` or ``output_rank0[_{year}].bp`` store.
     """
+
+    if format != "netcdf":
+        return _export_catchment_streams(
+            dataset=dataset,
+            mapping=mapping,
+            out_dir=out_dir,
+            var_name=var_name,
+            filename=filename,
+            dtype=dtype,
+            normalized=normalized,
+            device=device,
+            split_by_year=split_by_year,
+            units=units,
+            description=description,
+            storage=format,
+            open_writer=(
+                partial(ZarrOutputWriter, zarr_options=zarr_options)
+                if format == "zarr"
+                else partial(Adios2OutputWriter, adios2_options=adios2_options)
+            ),
+        )
 
     if netcdf_options.get("contiguous") is True:
         raise ValueError(
@@ -452,22 +643,10 @@ def export_catchment_data(
                 for name in names
             }
 
-            weights = _float64_weights(mapping, device)
-            if normalized:
-                # Each target (mapping row) sums to one.
-                indices = weights.indices()
-                normalized_values = normalize_target_weights(
-                    indices[0].cpu().numpy(),
-                    weights.values().cpu().numpy(),
-                    catchment_ids.size,
-                )
-                weights = torch.sparse_coo_tensor(
-                    indices,
-                    torch.from_numpy(normalized_values).to(device),
-                    weights.size(),
-                    dtype=torch.float64,
-                    device=device,
-                ).coalesce()
+            # Each target (mapping row) sums to one when normalized.
+            weights = _target_weights(
+                mapping, device, normalized=normalized, targets=catchment_ids.size
+            )
 
             out_dir.mkdir(parents=True, exist_ok=True)
             calendar = dataset.simulation_schedule.calendar
@@ -622,7 +801,7 @@ def export_quantiles(
     point_ids = space.selected_ids
     columns = point_ids.size
     # The written coordinate is an identity; a query may repeat IDs.
-    if np.unique(point_ids).size != columns:
+    if has_duplicates(point_ids):
         raise ValueError("export_quantiles requires unique selected IDs")
     steps = dataset.num_main_source_steps
     _declared_names(dataset, name)

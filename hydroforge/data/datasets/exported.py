@@ -29,8 +29,8 @@ from pydantic import (
 
 from hydroforge.core.arrays import IdSelection, immutable_array
 from hydroforge.core.time import DateLike, parse_utc_offset_label
-from hydroforge.core.validation import HydroForgeModel
-from hydroforge.data.datasets.base import ForcingDataset, SourceDirectory
+from hydroforge.core.validation import FrozenMapping, HydroForgeModel
+from hydroforge.data.datasets.base import ForcingDataset
 from hydroforge.data.datasets.keys import single_file_key
 from hydroforge.data.datasets.plan import (
     DatasetPlan,
@@ -52,15 +52,38 @@ from hydroforge.data.datasets.storage import (
     variable_units,
 )
 from hydroforge.data.datasets.timeline import ReadOp, StorageLayout
-from hydroforge.io.files import SourceFiles
+from hydroforge.io.adios2.read import BP5Sources
+from hydroforge.io.files import (
+    Container,
+    ContainerVariable,
+    Inspection,
+    SourceFiles,
+    variable_container,
+)
 from hydroforge.io.netcdf.read import (
     configure_variable_cache,
     decoded_element_bytes,
-    plan_read_chunk_len,
+    plan_variable_chunk_len,
     prefer_sparse_axis,
     read_variable,
 )
-from hydroforge.io.rank_output.schema import POINT_DIM, TIME_DIM, read_point_coordinate
+from hydroforge.io.rank_output.catalog import newest_rank_files
+from hydroforge.io.rank_output.schema import (
+    FORMAT_STORAGES,
+    POINT_DIM,
+    RANK_FILE_NAMES,
+    TIME_DIM,
+    RankFormat,
+    RankStorage,
+    read_point_coordinate,
+)
+from hydroforge.io.zarr.options import (
+    StoreURL,
+    is_remote_url,
+    local_store_path,
+    store_location,
+)
+from hydroforge.io.zarr.read import ZarrSources
 from hydroforge.parallel.distributed import is_rank_zero
 
 logger = logging.getLogger(__name__)
@@ -96,6 +119,17 @@ def _window_starts(value: np.ndarray) -> np.ndarray:
 
 _TimeShift = Annotated[
     np.ndarray, AfterValidator(partial(_int64_vector, label="time_shift_steps"))
+]
+
+
+def _source_location(value: Path | str) -> Path | str:
+    if isinstance(value, str) and is_remote_url(value):
+        return value
+    return local_store_path(value).absolute()
+
+
+_SourceLocation = Annotated[
+    str | Annotated[Path, Field(strict=False)], AfterValidator(_source_location)
 ]
 
 
@@ -195,12 +229,32 @@ def _column_window(selection: np.ndarray | None) -> tuple[slice, np.ndarray | No
     return slice(start, int(selection.max()) + 1), selection - start
 
 
+def single_store_storage(location: Path | StoreURL) -> RankStorage | None:
+    """The storage of a location that is itself one file or store, else ``None``."""
+
+    if isinstance(location, StoreURL):
+        return "zarr" if location.name.endswith(".zarr") else None
+    if location.is_file():
+        return "netcdf" if location.suffix == ".nc" else None
+    if location.suffix == ".zarr" or (location / "zarr.json").is_file():
+        return "zarr"
+    if location.suffix == ".bp" or (location / "md.idx").is_file():
+        return "adios2"
+    return None
+
+
 class ExportedDataset(ForcingDataset):
     """Pre-aggregated catchment forcing ``(time, saved_points)``.
 
     Typically reads files written by ``export_catchment_data``:
     ``{prefix}{time_to_key(time)}{suffix}`` holding ``time``, the point
-    coordinate ``coord_name`` on ``saved_points`` and ``var_name``.
+    coordinate ``coord_name`` on ``saved_points`` and ``var_name``.  Without
+    ``prefix`` and ``suffix``, ``base_dir`` is one such file or store, or the
+    directory of the rank-0 outputs, where ``format`` restricts the search to
+    one backend (NetCDF, Zarr or BP5) and ``"auto"`` reads the one that wrote
+    ``var_name`` last.  Zarr stores may also lie at an object-store URL,
+    opened with ``storage_options``; ``group`` names the group holding the
+    variable where it is neither the root nor named after the variable.
     :meth:`selected` returns a view in a requested ID order, optionally with a
     per-column time shift; values need no mapping, so :meth:`shard_forcing`
     only checks the batch.  Missing and non-finite values are rejected unless
@@ -213,11 +267,14 @@ class ExportedDataset(ForcingDataset):
     workers started by spawn or forkserver load their own on first use.
     """
 
-    base_dir: SourceDirectory
+    base_dir: _SourceLocation
     var_name: str
-    prefix: str
+    prefix: str | None = None
     chunk_len: int | None = Field(default=None, ge=1)
-    suffix: str = "rank0.nc"
+    suffix: str | None = None
+    format: RankFormat = "auto"
+    group: str | None = None
+    storage_options: FrozenMapping[str, Any] = Field(default_factory=dict)
     time_to_key: Callable[[DateLike], str] = single_file_key
     coord_name: str = "catchment_id"
     in_memory: bool = False
@@ -243,18 +300,97 @@ class ExportedDataset(ForcingDataset):
 
         return self._file_clock
 
+    def _source_layout(
+        self, domain: TemporalDomain
+    ) -> tuple[RankStorage, StorageLayout]:
+        """The storage of the exported files and where the file of each key lies."""
+
+        base = store_location(self.base_dir, self.storage_options)
+        storages = FORMAT_STORAGES[self.format]
+        if isinstance(base, StoreURL):
+            if "zarr" not in storages:
+                raise ValueError(
+                    f"format={self.format!r} cannot read from the object store {base}"
+                )
+            storages = FORMAT_STORAGES["zarr"]
+        if self.prefix is not None or self.suffix is not None:
+            named = (
+                storage
+                for storage in storages
+                if (self.suffix or "").endswith(RANK_FILE_NAMES[storage][1])
+            )
+            storage = next(named, storages[0])
+            return storage, self._rank_layout(base, storage)
+        storage = single_store_storage(base)
+        if storage is not None:
+            if storage not in storages:
+                raise ValueError(
+                    f"base_dir {base} is a {storage} store; "
+                    f"format={self.format!r} cannot read it"
+                )
+            if self.time_to_key is not single_file_key:
+                raise ValueError(
+                    "a base_dir naming one store requires time_to_key=single_file_key"
+                )
+            return storage, StorageLayout(
+                base_dir=base.parent,
+                prefix="",
+                suffix=base.name,
+                time_to_key=single_file_key,
+            )
+        layouts = {storage: self._rank_layout(base, storage) for storage in storages}
+        storage = storages[0]
+        if len(layouts) > 1:
+            first = {
+                storage: layout.path(layout.keys()(domain.start))
+                for storage, layout in layouts.items()
+            }
+            newest = newest_rank_files(
+                {storage: [path] for storage, path in first.items() if path.exists()},
+                self.var_name,
+                label=SOURCE_FILE_LABEL,
+            )
+            if newest is not None:
+                storage, files = newest
+                files.close()
+        return storage, layouts[storage]
+
+    def _rank_layout(
+        self, base_dir: Path | StoreURL, storage: RankStorage
+    ) -> StorageLayout:
+        """The declared names, completed by those of rank-0 outputs."""
+
+        stem, suffix = RANK_FILE_NAMES[storage]
+        prefix = f"{stem.format(var=self.var_name)}0"
+        if self.time_to_key is not single_file_key:
+            prefix += "_"
+        if self.prefix is not None:
+            prefix = self.prefix
+            if storage == "netcdf":
+                suffix = "rank0.nc"
+        return StorageLayout(
+            base_dir=base_dir,
+            prefix=prefix,
+            suffix=suffix if self.suffix is None else self.suffix,
+            time_to_key=self.time_to_key,
+        )
+
+    def _source_inspection(self, storage: RankStorage) -> Inspection:
+        """Identity-checked access to the files while the plan compiles."""
+
+        if storage == "zarr":
+            return ZarrSources.inspect(label=SOURCE_FILE_LABEL)
+        if storage == "adios2":
+            return BP5Sources.inspect(label=SOURCE_FILE_LABEL, output=self.var_name)
+        return SourceFiles.inspect(label=SOURCE_FILE_LABEL)
+
     def _compile_plan(self, domain: TemporalDomain) -> DatasetPlan:
         if (self.window_length is None) != (self.window_starts is None):
             raise ValueError(
                 "window_length and window_starts must be declared together"
             )
-        layout = StorageLayout(
-            base_dir=Path(self.base_dir),
-            prefix=self.prefix,
-            suffix=self.suffix,
-            time_to_key=self.time_to_key,
-        )
-        inspection = SourceFiles.inspect(label=SOURCE_FILE_LABEL)
+        storage, layout = self._source_layout(domain)
+        inspection = self._source_inspection(storage)
         points = _PointShards(self.var_name, self.coord_name)
         scan, domain = scan_storage(
             self,
@@ -263,6 +399,7 @@ class ExportedDataset(ForcingDataset):
             inspection,
             storage_offset=timedelta(0),
             inspect_variable=points.inspect,
+            group=self.group,
         )
         if len(scan.clocks) > 1:
             raise ValueError(
@@ -270,6 +407,11 @@ class ExportedDataset(ForcingDataset):
                 f"(utc_offset {sorted(map(str, scan.clocks))})"
             )
         self._file_clock = parse_utc_offset_label(next(iter(scan.clocks), None))
+
+        def planned_records(path: Path | StoreURL) -> int:
+            with inspection.open_container(path) as root:
+                return plan_variable_chunk_len(self._variable(root), profile="points")
+
         plan = self._planned(
             domain,
             storage_chunk_len(
@@ -279,9 +421,7 @@ class ExportedDataset(ForcingDataset):
                 inspection,
                 scan,
                 storage_offset=timedelta(0),
-                plan=partial(
-                    plan_read_chunk_len, var_name=self.var_name, profile="points"
-                ),
+                plan=planned_records,
             ),
         )
         unit_factor, unit_scale, unit_offset = resolve_units(self, points.units)
@@ -323,6 +463,10 @@ class ExportedDataset(ForcingDataset):
     def _read_source(self, index: int) -> np.ndarray | dict[str, np.ndarray]:
         return self._read_values(self._store.timeline.reads[index], *self._columns)
 
+    def _variable(self, root: Container) -> ContainerVariable:
+        dataset = variable_container(root, self.var_name, group=self.group)
+        return dataset.variables[self.var_name]
+
     def _read_ops(
         self,
         operations: Sequence[ReadOp],
@@ -335,8 +479,8 @@ class ExportedDataset(ForcingDataset):
         for key, rows in operations:
             if not rows:
                 continue
-            with self._store.files.open_netcdf(self._store.path(key)) as dataset:
-                variable = dataset.variables[self.var_name]
+            with self._store.files.open_container(self._store.path(key)) as root:
+                variable = self._variable(root)
                 file_columns, file_reorder = columns, reorder
                 if isinstance(columns, slice) and reorder is not None:
                     positions = columns.start + reorder
@@ -363,6 +507,9 @@ class ExportedDataset(ForcingDataset):
             )
         )
 
+    def _source_zero(self) -> float:
+        return self._store.source_zero
+
     def _convert(self, values: np.ndarray) -> np.ndarray | dict[str, np.ndarray]:
         return self._store.finish(
             values, out_dtype=self.out_dtype, label="exported dataset"
@@ -375,14 +522,12 @@ class ExportedDataset(ForcingDataset):
         if self.time_aggregation is not None or self._store.converts_units:
             width = max(width, 8)
         for key in dict.fromkeys(key for key, _rows in operations):
-            with self._store.files.open_netcdf(self._store.path(key)) as dataset:
-                width = max(
-                    width, decoded_element_bytes(dataset.variables[self.var_name])
-                )
+            with self._store.files.open_container(self._store.path(key)) as root:
+                width = max(width, decoded_element_bytes(self._variable(root)))
         return width
 
     def close(self) -> None:
-        """Close this process's persistent NetCDF read handles."""
+        """Close this process's persistent read handles."""
 
         self._store.files.close()
 

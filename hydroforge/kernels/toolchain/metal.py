@@ -92,6 +92,19 @@ def load_metal_kernel():
             )
 
 
+def finish_metal_releases() -> None:
+    """Wait for the queued GPU work and free the resources released behind it.
+
+    A released binding or ICB, and every tensor it encoded, stays alive until
+    its command buffer completes. PyTorch commits that buffer only with later
+    MPS work, which may never come once a model has closed.
+    """
+
+    if load_metal_kernel.cache_info().currsize:
+        torch.mps.synchronize()
+        load_metal_kernel().drain_retired_resources()
+
+
 MetalOrigin = Literal["physics", "aten", "framework"]
 
 # Safe math still contracts ``a * b + c`` within one statement; this pragma,
@@ -113,11 +126,7 @@ def compile_fast_math(*, origin: MetalOrigin, encoding: str = "native") -> bool:
     error-free transforms of the pair arithmetic.  Their physics code still
     sees ``HYDROFORGE_FAST_MATH`` and opts single float operations in.
     """
-    return (
-        origin == "physics"
-        and encoding == "native"
-        and METAL.math.physics_fast_math
-    )
+    return origin == "physics" and encoding == "native" and METAL.math.physics_fast_math
 
 
 def prepare_source(
@@ -144,10 +153,16 @@ def prepare_source(
     if origin == "physics" and METAL.math.physics_fast_math:
         # Idempotent: the source may already carry the pragma and the define.
         pragma = _NO_CONTRACTION if source.startswith(_NO_CONTRACTION) else ""
-        body = source[len(pragma):]
+        body = source[len(pragma) :]
         if not body.startswith(_FAST_MATH_DEFINE):
             source = pragma + _FAST_MATH_DEFINE + body
-    if origin == "framework" or encoding == "float32x2":
+    # Physics contracts only under fast math, as on CUDA and Triton: a kernel's
+    # rounding does not change with the code generated around it.
+    if (
+        origin == "framework"
+        or encoding == "float32x2"
+        or (origin == "physics" and not METAL.math.physics_fast_math)
+    ):
         if not source.startswith(_NO_CONTRACTION):
             source = _NO_CONTRACTION + source
     return source
@@ -159,9 +174,9 @@ def library(source: str, *, origin: MetalOrigin, encoding: str = "native") -> in
     Metal otherwise compiles with fast math.  Physics libraries follow the
     math mode; ATen stand-ins for torch operators and framework libraries
     keep safe math so their NaN and finiteness checks survive.  Framework
-    libraries (statistics, step fields, loop control) also never contract
-    multiplies and adds, so their results do not depend on how the generated
-    code is structured.
+    libraries (statistics, step fields, loop control) never contract
+    multiplies and adds and physics libraries only under fast math, so their
+    results do not depend on how the generated code is structured.
     """
 
     source = prepare_source(source, origin=origin, encoding=encoding)
@@ -299,7 +314,9 @@ class MetalCommandSequence:
                 "Metal ICB capture", (lambda: native.release_icb(graph_id),)
             ):
                 raise
-        return MetalNoOpICB() if native is None else MetalICB(native, graph_id)
+        if native is None:
+            return MetalNoOpICB()
+        return MetalICB(native, graph_id, len(pipelines))
 
 
 @dataclass
@@ -320,6 +337,7 @@ class MetalICB:
 
     _native: Any
     graph_id: int
+    command_count: int
     _closed: bool = field(default=False, init=False)
 
     def replay(self, replays: int = 1) -> None:
@@ -328,6 +346,16 @@ class MetalICB:
         if self._closed:
             raise RuntimeError("Metal ICB is closed")
         self._native.replay_icb(self.graph_id, replays)
+
+    def replay_range(self, execution_range: torch.Tensor, replays: int) -> None:
+        """Replay up to ``replays`` times the ``(location, length)`` range of
+        commands that ``execution_range`` holds when the GPU starts each."""
+
+        if type(replays) is not int or replays < 1:
+            raise ValueError("Metal replay count must be a positive exact int")
+        if self._closed:
+            raise RuntimeError("Metal ICB is closed")
+        self._native.replay_icb_range(self.graph_id, execution_range, replays)
 
     def close(self) -> None:
         if not self._closed:

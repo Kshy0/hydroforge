@@ -24,7 +24,7 @@ from hydroforge.contracts.fields import (
     TensorMetadata,
 )
 from hydroforge.contracts.views import OutputUnion, OutputView, view_indices
-from hydroforge.core.arrays import find_indices_in_torch
+from hydroforge.core.arrays import find_indices_in_torch, sorted_unique
 from hydroforge.core.events import emit
 from hydroforge.core.expr import ExpressionSource, ScatterSource, TensorSource
 from hydroforge.declare.tensors import ModuleTensors
@@ -90,9 +90,9 @@ def bind_output(
                     indices = (
                         torch.empty(0, dtype=torch.int32, device=device)
                         if selected.numel() == 0
-                        else find_indices_in_torch(selected, coordinate_tensor).to(
-                            device
-                        )
+                        else find_indices_in_torch(
+                            selected.to(coordinate_tensor.device), coordinate_tensor
+                        ).to(device)
                     )
                     if selections is not None:
                         selections[selection] = (coordinate_tensor, selected, indices)
@@ -156,9 +156,13 @@ class _StatisticsBinder:
             output_dir=plan.output.directory,
             rank=plan.spatial_rank,
             world_size=plan.spatial_world_size,
-            num_workers=config.workers,
+            num_workers=config.effective_workers,
             output_split_by_year=config.split_by_year,
             output_staging_dir=config.staging_dir,
+            output_sink=config.sink,
+            netcdf_layout=config.netcdf_layout,
+            zarr_options=config.zarr,
+            adios2_options=config.adios2,
             ensemble_size=(
                 1 if plan.local_ensemble_size is None else plan.local_ensemble_size
             ),
@@ -594,7 +598,7 @@ class _StatisticsBinder:
                 cells = np.stack([item.reshape(-1) for item in grid], axis=1)
             found.append(cells)
         cells = np.concatenate(found)
-        numbers = np.unique(np.ravel_multi_index(tuple(cells.T), extents))
+        numbers = sorted_unique(np.ravel_multi_index(tuple(cells.T), extents))
         return np.stack(np.unravel_index(numbers, extents)).astype(np.int64), numbers
 
     def _owned_rows(self, coordinate: str | None, rows: int) -> int:

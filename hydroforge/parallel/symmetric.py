@@ -15,8 +15,8 @@ into it and release a signal word the receiver acquires.
 The memory backend is process-wide and fixed by the first allocation:
 ``"CUDA"`` maps peers through CUDA IPC (ranks of one node, no NVSHMEM
 bootstrap), ``"NVSHMEM"`` also reaches peers of other nodes through NVSHMEM
-puts. Every rank agrees whether all peers are mapped; :func:`peers_share_node`
-decides beforehand whether CUDA IPC can map them at all.
+puts. Every rank agrees whether all peers are mapped; :func:`ipc_problem`
+tells beforehand why CUDA IPC could not map them.
 """
 
 from __future__ import annotations
@@ -166,18 +166,6 @@ def nvshmem_problem(backend: str, facts: tuple[RankFacts, ...]) -> str | None:
     return None
 
 
-def peers_share_node(group: Any, device: torch.device | None = None) -> bool:
-    """Whether every rank of ``group`` can map the others' memory over CUDA IPC.
-
-    Collective over ``group``; decided before any symmetric allocation, since
-    a rendezvous that cannot map a peer fails instead of reporting it.
-    """
-
-    if device is None:
-        device = torch.device("cuda", torch.cuda.current_device())
-    return ipc_problem(gather_rank_facts(group, device)) is None
-
-
 def symmetric_memory(memory: Memory, device: torch.device) -> Any:
     """Select the process-wide symmetric-memory backend, once."""
 
@@ -268,6 +256,5 @@ __all__ = [
     "gather_rank_facts",
     "ipc_problem",
     "nvshmem_problem",
-    "peers_share_node",
     "symmetric_memory",
 ]

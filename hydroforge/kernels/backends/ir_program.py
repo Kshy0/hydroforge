@@ -89,12 +89,16 @@ def save_ir_source(directory: Path, rank: int, text: str, suffix: str) -> Path:
 
 @dataclass(frozen=True, slots=True)
 class IrKernel:
-    """One kernel-IR entry with symbolic scalar bindings and optional phase gate."""
+    """One kernel-IR entry with symbolic scalar bindings and optional phase gate.
+
+    Each unit of ``extent`` spans ``lanes`` lanes of a Triton tile: a block of
+    ``BLOCK_SIZE`` lanes takes that many fewer units."""
 
     function: KernelFunction
     scalars: Mapping[str, Any] = field(default_factory=dict)
     extent: Any = None
     phase_mask: int | None = None
+    lanes: int = 1
 
 
 @dataclass(frozen=True, slots=True)
@@ -305,7 +309,7 @@ def _compile_triton_program(
             )
             if extent == 0:
                 continue
-            width = 1 if kernel.extent is None else block_size
+            width = 1 if kernel.extent is None else max(1, block_size // kernel.lanes)
             arguments = tuple(
                 states[param.name]
                 if param.access is not None
@@ -593,6 +597,15 @@ def _tracked(states: Mapping[str, torch.Tensor]) -> bool:
     )
 
 
+# Inductor's Triton code divides approximately and fuses products into sums.
+# These options give the results of eager execution and of the other backends.
+_EAGER_NUMERICS = {
+    "eager_numerics.disable_ftz": True,
+    "eager_numerics.division_rounding": True,
+    "emulate_precision_casts": True,
+}
+
+
 def _compile_torch_program(
     kernels: tuple[IrKernel, ...],
     settle_kernels: tuple[IrKernel, ...],
@@ -645,7 +658,9 @@ def _compile_torch_program(
         entry = runs.get(phase)
         if entry is None:
             entry = runs[phase] = torch.compile(
-                getattr(module, f"update_{phase}"), dynamic=False
+                getattr(module, f"update_{phase}"),
+                dynamic=False,
+                options=_EAGER_NUMERICS,
             )
         entry(states)
 
@@ -818,7 +833,6 @@ def compile_ir_scalar_variants(
     """Compile a single-lane scalar IR kernel specialized over ``variants``."""
 
     buffer_params = [param for param in function.params if param.access is not None]
-    scalar_params = [param for param in function.params if param.access is None]
     states = dict(zip((param.name for param in buffer_params), tensors, strict=True))
     if dialect == "torch":
         sizes = {name: tensor.numel() for name, tensor in states.items()}
@@ -883,8 +897,11 @@ def compile_ir_scalar_variants(
 
         def run_triton(key: Any) -> None:
             spec = variants[key]
-            scalars = tuple(spec[param.name] for param in scalar_params)
-            launch(*tensors, *scalars, BLOCK_SIZE=1, num_warps=1)
+            arguments = (
+                states[param.name] if param.access is not None else spec[param.name]
+                for param in function.params
+            )
+            launch(*arguments, BLOCK_SIZE=1, num_warps=1)
 
         def warmup() -> None:
             with warming_up():

@@ -238,7 +238,9 @@ def parse_file_annotations(
     entries: list[UpstreamFix] = []
     issues: list[ValidationIssue] = []
     lines = text.splitlines()
-    py_comments = _python_comment_line_numbers(text) if rel_file.endswith(".py") else None
+    py_comments = (
+        _python_comment_line_numbers(text) if rel_file.endswith(".py") else None
+    )
     n = len(lines)
     i = 0
 

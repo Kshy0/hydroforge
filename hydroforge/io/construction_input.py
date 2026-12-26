@@ -43,9 +43,11 @@ from pydantic import Field, InstanceOf, validate_call
 
 from hydroforge.contracts.options import HydroForgeOptionWarning, OptionsConfig
 from hydroforge.contracts.slab import DEFAULT_DOMAIN
+from hydroforge.core.arrays import has_duplicates
 from hydroforge.core.errors import user_stacklevel
 from hydroforge.core.naming import validate_netcdf_name
 from hydroforge.core.validation import HydroForgeModel
+from hydroforge.io.files import Container
 from hydroforge.io.netcdf.encoding import (
     BOOL_NETCDF_READ_DTYPES,
     COMPLETE_DATA_ATTR,
@@ -246,6 +248,92 @@ def construction_dims(
     return tuple(dims)
 
 
+def construction_layout(
+    layouts: Mapping[str, tuple[np.dtype, tuple[int, ...]]],
+    partitions: Mapping[str, str],
+    axes: Mapping[str, int] | None = None,
+) -> tuple[dict[str, tuple[str, ...]], dict[str, int]]:
+    """Return every variable's dimension names and every dimension's length.
+
+    ``layouts`` maps each variable to its ``(dtype, shape)``.  Dimensions
+    follow :func:`construction_dims`; one shared by two variables must have
+    one length.
+    """
+
+    axes = axes or {}
+    _check_partitions(layouts, partitions)
+    dims: dict[str, tuple[str, ...]] = {}
+    sizes: dict[str, int] = {}
+    for name, (_dtype, shape) in layouts.items():
+        validate_netcdf_name(name)
+        dims[name] = construction_dims(
+            name, len(shape), partition=partitions.get(name), axis=axes.get(name, 0)
+        )
+        for dim, size in zip(dims[name], shape, strict=True):
+            previous = sizes.setdefault(dim, size)
+            if previous != size:
+                raise ValueError(
+                    f"construction input {name!r} has length {size} along {dim!r}, which already has length {previous}"
+                )
+    return dims, sizes
+
+
+def _check_partitions(
+    layouts: Mapping[str, tuple[np.dtype, tuple[int, ...]]],
+    partitions: Mapping[str, str],
+) -> None:
+    missing = set(partitions).union(partitions.values()).difference(layouts)
+    if missing:
+        raise ValueError(
+            f"construction partitions refer to missing variables: {sorted(missing)}"
+        )
+    for group in set(partitions.values()):
+        if partitions.get(group) != group:
+            raise ValueError(f"construction coordinate {group!r} must partition itself")
+        dtype, shape = layouts[group]
+        if len(shape) != 1 or dtype.kind not in "iu":
+            raise TypeError(
+                f"construction coordinate {group!r} must be a one-dimensional integer vector"
+            )
+
+
+def construction_arrays(values: Mapping[str, Any]) -> dict[str, np.ndarray]:
+    """The host arrays of one construction input; none may have missing values."""
+
+    arrays = {}
+    for name, value in values.items():
+        if np.ma.isMaskedArray(value) and np.any(np.ma.getmaskarray(value)):
+            raise ValueError(f"construction input {name!r} contains missing values")
+        arrays[name] = np.asarray(value)
+    return arrays
+
+
+def fingerprint_attributes(
+    options: OptionsConfig | None, opened_modules: tuple[str, ...] | None
+) -> dict[str, Any]:
+    """:func:`options_attributes`, or none without ``options``."""
+
+    if options is None:
+        if opened_modules is not None:
+            raise ValueError("opened_modules requires options")
+        return {}
+    return options_attributes(options, opened_modules=opened_modules)
+
+
+def check_merge_paths(path: Path, parts: Sequence[Path]) -> None:
+    """Reject repeated parts and an output that would overwrite a part."""
+
+    identities = set()
+    for part in parts:
+        status = part.stat()
+        identity = (status.st_dev, status.st_ino)
+        if identity in identities:
+            raise ValueError("construction input parts must identify distinct files")
+        identities.add(identity)
+        if path.resolve() == part.resolve() or (path.exists() and path.samefile(part)):
+            raise ValueError("construction output must not overwrite an input part")
+
+
 @dataclass(frozen=True, slots=True)
 class _VariablePlan:
     dtype: np.dtype
@@ -266,19 +354,7 @@ def _plan_variables(
 
     axes = axes or {}
 
-    missing = set(partitions).union(partitions.values()).difference(layouts)
-    if missing:
-        raise ValueError(
-            f"construction partitions refer to missing variables: {sorted(missing)}"
-        )
-    for group in set(partitions.values()):
-        if partitions.get(group) != group:
-            raise ValueError(f"construction coordinate {group!r} must partition itself")
-        dtype, shape = layouts[group]
-        if len(shape) != 1 or dtype.kind not in "iu":
-            raise TypeError(
-                f"construction coordinate {group!r} must be a one-dimensional integer vector"
-            )
+    _check_partitions(layouts, partitions)
     dimensions: dict[str, int] = {}
     canonical_names = {}
     canonical_dimensions = {}
@@ -378,11 +454,7 @@ def write_construction_input(
     modules (see :func:`options_attributes`).
     """
 
-    arrays = {}
-    for name, value in values.items():
-        if np.ma.isMaskedArray(value) and np.any(np.ma.getmaskarray(value)):
-            raise ValueError(f"construction input {name!r} contains missing values")
-        arrays[name] = np.asarray(value)
+    arrays = construction_arrays(values)
     plans = _plan_variables(
         {name: (value.dtype, value.shape) for name, value in arrays.items()},
         partitions,
@@ -390,13 +462,7 @@ def write_construction_input(
         axes,
     )
     ensure_hdf5_plugins()
-    if options is None and opened_modules is not None:
-        raise ValueError("opened_modules requires options")
-    attributes = (
-        {}
-        if options is None
-        else options_attributes(options, opened_modules=opened_modules)
-    )
+    attributes = fingerprint_attributes(options, opened_modules)
     with Dataset(path, "w", format="NETCDF4") as dataset:
         for name, value in attributes.items():
             dataset.setncattr(name, value)
@@ -429,6 +495,169 @@ def _same_layout(values: np.ndarray, plan: _VariablePlan, axis: int = 0) -> bool
     )
 
 
+@dataclass(frozen=True, slots=True)
+class ConstructionMerge:
+    """How the validated rank parts of one construction input join."""
+
+    parts: Sequence[Path]
+    datasets: Sequence[Container]
+    partitions: Mapping[str, str]
+    axes: Mapping[str, int]
+    # Decoded dtype and merged shape of every variable, in part zero's order.
+    layouts: Mapping[str, tuple[np.dtype, tuple[int, ...]]]
+    coordinates: Mapping[str, Sequence[np.ndarray]]
+    # The part order of every group.
+    orders: Mapping[str, Sequence[int]]
+    # Located entities: the place of every concatenated entry.
+    places: Mapping[str, np.ndarray]
+
+    def value(self, name: str) -> np.ndarray:
+        """Return the complete merged values of ``name``."""
+
+        group = self.partitions.get(name)
+        pieces = [
+            _read(self.parts[index], self.datasets[index].variables[name], name)
+            for index in ((0,) if group is None else self.orders[group])
+        ]
+        if group is None:
+            return pieces[0]
+        cut = self.axes.get(name, 0)
+        values = np.concatenate(pieces, axis=cut)
+        if group not in self.places:
+            return values
+        placed = np.empty_like(values)
+        placed[(slice(None),) * cut + (self.places[group],)] = values
+        return placed
+
+
+def plan_construction_merge(
+    parts: Sequence[Path],
+    datasets: Sequence[Container],
+    *,
+    partitions: Mapping[str, str],
+    axes: Mapping[str, int],
+) -> ConstructionMerge:
+    """Validate opened rank parts and bind how :func:`merge_construction_parts`
+    joins them."""
+
+    groups = sorted(set(partitions.values()))
+    for group in groups:
+        if partitions.get(group) != group:
+            raise ValueError(f"construction coordinate {group!r} must partition itself")
+    coordinates: dict[str, list[np.ndarray]] = {group: [] for group in groups}
+    layouts = {}
+    signatures = {}
+    for index, (part, dataset) in enumerate(zip(parts, datasets, strict=True)):
+        if dataset.ncattrs():
+            raise ValueError(
+                f"construction part {str(part)!r} must not contain global "
+                f"attributes: {sorted(dataset.ncattrs())}"
+            )
+        missing = set(partitions).difference(dataset.variables)
+        if missing:
+            raise ValueError(
+                f"construction part {str(part)!r} is missing partitioned "
+                f"variables: {sorted(missing)}"
+            )
+        unexpected = set(dataset.variables).difference(partitions)
+        if index and unexpected:
+            raise ValueError(
+                f"construction part {str(part)!r} of rank {index} contains "
+                f"unpartitioned variables: {sorted(unexpected)}"
+            )
+        for name, variable in dataset.variables.items():
+            dtype = decoded_dtype(variable)
+            logical = getattr(variable, LOGICAL_DTYPE_ATTR, None)
+            if logical == "bool":
+                if np.dtype(variable.dtype) not in BOOL_NETCDF_READ_DTYPES:
+                    raise TypeError(
+                        f"boolean NetCDF variable {name!r} must use i1/u1 storage"
+                    )
+                dtype = np.dtype(bool)
+            cut = axes.get(name, 0) if name in partitions else 0
+            signature = (
+                # A string's width is a property of its values.
+                dtype.kind if dtype.kind in "SU" else dtype,
+                (*variable.shape[:cut], *variable.shape[cut + 1 :]),
+                logical,
+            )
+            if index == 0:
+                signatures[name] = signature
+                layouts[name] = (dtype, variable.shape)
+            elif signature != signatures[name]:
+                raise TypeError(
+                    f"construction part {str(part)!r} variable {name!r} has "
+                    f"dtype, trailing shape and logical dtype {signature}, expected {signatures[name]}"
+                )
+        for group in groups:
+            ids = _read(part, dataset.variables[group], group)
+            if ids.ndim != 1 or ids.dtype.kind not in "iu":
+                raise TypeError(
+                    f"construction coordinate {group!r} must be a "
+                    "one-dimensional integer vector"
+                )
+            coordinates[group].append(ids)
+        for name, group in partitions.items():
+            shape = dataset.variables[name].shape
+            length = coordinates[group][index].size
+            if len(shape) <= axes.get(name, 0) or shape[axes.get(name, 0)] != length:
+                raise ValueError(
+                    f"construction part {str(part)!r} variable {name!r} does "
+                    f"not match the length {length} of coordinate group {group!r}"
+                )
+    # Slab blocks follow node order, not rank order: each slab
+    # coordinate joins its parts by its own global rows, which must then
+    # cover the axis in order; other groups keep part order.
+    orders = {}
+    places: dict[str, np.ndarray] = {}
+    for group, pieces in coordinates.items():
+        order = list(range(len(parts)))
+        if group.startswith(LOCATED_PREFIX):
+            ids = np.concatenate(pieces)
+            if not np.array_equal(np.sort(ids), np.arange(ids.size)):
+                raise ValueError(
+                    f"construction located coordinate {group!r} does not "
+                    f"cover entities 0..{ids.size - 1} exactly once"
+                )
+            places[group] = ids
+        elif is_slab_coordinate(group):
+            order.sort(key=lambda i: int(pieces[i][0]) if pieces[i].size else -1)
+            ids = np.concatenate([pieces[i] for i in order])
+            if not np.array_equal(ids, np.arange(ids.size)):
+                raise ValueError(
+                    f"construction slab coordinate {group!r} does not cover "
+                    f"rows 0..{ids.size - 1} exactly once in block order"
+                )
+        ids = np.concatenate(pieces)
+        if has_duplicates(ids):
+            raise ValueError(
+                f"construction coordinate {group!r} contains duplicate IDs across parts"
+            )
+        orders[group] = order
+
+    for name, group in partitions.items():
+        dtype, shape = layouts[name]
+        cut = axes.get(name, 0)
+        layouts[name] = (
+            dtype,
+            (
+                *shape[:cut],
+                sum(piece.size for piece in coordinates[group]),
+                *shape[cut + 1 :],
+            ),
+        )
+    return ConstructionMerge(
+        parts=parts,
+        datasets=datasets,
+        partitions=partitions,
+        axes=axes,
+        layouts=layouts,
+        coordinates=coordinates,
+        orders=orders,
+        places=places,
+    )
+
+
 @validate_call(config=HydroForgeModel.model_config)
 def merge_construction_parts(
     path: _FilePath,
@@ -457,136 +686,16 @@ def merge_construction_parts(
     """
 
     axes = axes or {}
-    input_identities = set()
-    for part in parts:
-        status = part.stat()
-        identity = (status.st_dev, status.st_ino)
-        if identity in input_identities:
-            raise ValueError("construction input parts must identify distinct files")
-        input_identities.add(identity)
-        if path.resolve() == part.resolve() or (path.exists() and path.samefile(part)):
-            raise ValueError("construction output must not overwrite an input part")
-    groups = sorted(set(partitions.values()))
-    for group in groups:
-        if partitions.get(group) != group:
-            raise ValueError(f"construction coordinate {group!r} must partition itself")
+    check_merge_paths(path, parts)
     ensure_hdf5_plugins()
     with ExitStack() as stack:
         datasets = [stack.enter_context(Dataset(part, "r")) for part in parts]
-        coordinates: dict[str, list[np.ndarray]] = {group: [] for group in groups}
-        layouts = {}
-        signatures = {}
-        for index, (part, dataset) in enumerate(zip(parts, datasets, strict=True)):
-            if dataset.ncattrs():
-                raise ValueError(
-                    f"construction part {str(part)!r} must not contain global "
-                    f"attributes: {sorted(dataset.ncattrs())}"
-                )
-            missing = set(partitions).difference(dataset.variables)
-            if missing:
-                raise ValueError(
-                    f"construction part {str(part)!r} is missing partitioned "
-                    f"variables: {sorted(missing)}"
-                )
-            unexpected = set(dataset.variables).difference(partitions)
-            if index and unexpected:
-                raise ValueError(
-                    f"construction part {str(part)!r} of rank {index} contains "
-                    f"unpartitioned variables: {sorted(unexpected)}"
-                )
-            for name, variable in dataset.variables.items():
-                dtype = decoded_dtype(variable)
-                logical = getattr(variable, LOGICAL_DTYPE_ATTR, None)
-                if logical == "bool":
-                    if np.dtype(variable.dtype) not in BOOL_NETCDF_READ_DTYPES:
-                        raise TypeError(
-                            f"boolean NetCDF variable {name!r} must use i1/u1 storage"
-                        )
-                    dtype = np.dtype(bool)
-                cut = axes.get(name, 0) if name in partitions else 0
-                signature = (
-                    dtype,
-                    (*variable.shape[:cut], *variable.shape[cut + 1 :]),
-                    logical,
-                )
-                if index == 0:
-                    signatures[name] = signature
-                    layouts[name] = (dtype, variable.shape)
-                elif signature != signatures[name]:
-                    raise TypeError(
-                        f"construction part {str(part)!r} variable {name!r} has "
-                        f"dtype, trailing shape and logical dtype {signature}, expected {signatures[name]}"
-                    )
-            for group in groups:
-                ids = _read(part, dataset.variables[group], group)
-                if ids.ndim != 1 or ids.dtype.kind not in "iu":
-                    raise TypeError(
-                        f"construction coordinate {group!r} must be a "
-                        "one-dimensional integer vector"
-                    )
-                coordinates[group].append(ids)
-            for name, group in partitions.items():
-                shape = dataset.variables[name].shape
-                length = coordinates[group][index].size
-                if (
-                    len(shape) <= axes.get(name, 0)
-                    or shape[axes.get(name, 0)] != length
-                ):
-                    raise ValueError(
-                        f"construction part {str(part)!r} variable {name!r} does "
-                        f"not match the length {length} of coordinate group {group!r}"
-                    )
-        # Slab blocks follow node order, not rank order: each slab
-        # coordinate joins its parts by its own global rows, which must then
-        # cover the axis in order; other groups keep part order.
-        orders = {}
-        # Located entities: the place of every concatenated entry.
-        places: dict[str, np.ndarray] = {}
-        for group, pieces in coordinates.items():
-            order = list(range(len(parts)))
-            if group.startswith(LOCATED_PREFIX):
-                ids = np.concatenate(pieces)
-                if not np.array_equal(np.sort(ids), np.arange(ids.size)):
-                    raise ValueError(
-                        f"construction located coordinate {group!r} does not "
-                        f"cover entities 0..{ids.size - 1} exactly once"
-                    )
-                places[group] = ids
-            elif is_slab_coordinate(group):
-                order.sort(key=lambda i: int(pieces[i][0]) if pieces[i].size else -1)
-                ids = np.concatenate([pieces[i] for i in order])
-                if not np.array_equal(ids, np.arange(ids.size)):
-                    raise ValueError(
-                        f"construction slab coordinate {group!r} does not cover "
-                        f"rows 0..{ids.size - 1} exactly once in block order"
-                    )
-            ids = np.concatenate(pieces)
-            if np.unique(ids).size != ids.size:
-                raise ValueError(
-                    f"construction coordinate {group!r} contains duplicate IDs "
-                    "across parts"
-                )
-            orders[group] = order
-
-        for name, group in partitions.items():
-            dtype, shape = layouts[name]
-            cut = axes.get(name, 0)
-            layouts[name] = (
-                dtype,
-                (
-                    *shape[:cut],
-                    sum(piece.size for piece in coordinates[group]),
-                    *shape[cut + 1 :],
-                ),
-            )
-        plans = _plan_variables(layouts, partitions, netcdf_options, axes)
-        if options is None and opened_modules is not None:
-            raise ValueError("opened_modules requires options")
-        attributes = (
-            {}
-            if options is None
-            else options_attributes(options, opened_modules=opened_modules)
+        merge = plan_construction_merge(
+            parts, datasets, partitions=partitions, axes=axes
         )
+        coordinates, places = merge.coordinates, merge.places
+        plans = _plan_variables(merge.layouts, partitions, netcdf_options, axes)
+        attributes = fingerprint_attributes(options, opened_modules)
         with Dataset(path, "w", format="NETCDF4") as merged:
             for name, value in attributes.items():
                 merged.setncattr(name, value)
@@ -623,7 +732,7 @@ def merge_construction_parts(
                         variable[...] = placed.astype(plan.storage, copy=False)
                     continue
                 offset = 0
-                for index in orders[group]:
+                for index in merge.orders[group]:
                     part, dataset = parts[index], datasets[index]
                     values = (
                         coordinates[name][index]

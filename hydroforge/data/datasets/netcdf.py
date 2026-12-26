@@ -18,7 +18,11 @@ from typing import Annotated, Any, Literal
 import numpy as np
 from pydantic import AfterValidator, BeforeValidator, Field, PrivateAttr
 
-from hydroforge.core.arrays import canonical_float64, immutable_array
+from hydroforge.core.arrays import (
+    canonical_float64,
+    has_duplicates,
+    immutable_array,
+)
 from hydroforge.core.time import DateLike, timedelta_microseconds, utc_offset_duration
 from hydroforge.data.datasets.base import ForcingDataset, SourceDirectory
 from hydroforge.data.datasets.keys import yearly_time_to_key
@@ -47,7 +51,7 @@ from hydroforge.data.datasets.utc_offsets import (
     utc_offset_value,
 )
 from hydroforge.data.datasets.values import MissingPolicy
-from hydroforge.io.files import SourceFiles
+from hydroforge.io.files import Inspection, SourceFiles
 from hydroforge.io.netcdf.coordinates import LATITUDE_NAMES, LONGITUDE_NAMES, read_axis
 from hydroforge.io.netcdf.read import (
     configure_variable_cache,
@@ -138,7 +142,13 @@ class _GridShards:
             values = canonical_float64(
                 coordinate.values, label=f"{label} coordinate in {path.name}"
             )
-            if np.unique(values).size != values.size:
+            # NetCDF dimensions share one length; Zarr dimension names do not.
+            if values.size != variable.shape[axis]:
+                raise ValueError(
+                    f"{label} coordinate length {values.size} in {path.name} does "
+                    f"not match the variable's extent {variable.shape[axis]}"
+                )
+            if has_duplicates(values):
                 raise ValueError(
                     f"{label} coordinate in {path.name} contains duplicate values"
                 )
@@ -365,13 +375,8 @@ class NetCDFDataset(ForcingDataset):
     def _compile_plan(self, domain: TemporalDomain) -> DatasetPlan:
         if self._shifted:
             return self._compile_shifted_plan(domain)
-        layout = StorageLayout(
-            base_dir=Path(self.base_dir),
-            prefix=self.prefix,
-            suffix=self.suffix,
-            time_to_key=self.time_to_key,
-        )
-        inspection = SourceFiles.inspect(label=SOURCE_FILE_LABEL)
+        layout = self._storage_layout()
+        inspection = self._source_inspection()
         grid = _GridShards(self.var_name)
         offset = self._storage_offset()
         scan, domain = scan_storage(
@@ -424,13 +429,8 @@ class NetCDFDataset(ForcingDataset):
                 "_read_times to combine it with utc_offset"
             )
 
-        layout = StorageLayout(
-            base_dir=Path(self.base_dir),
-            prefix=self.prefix,
-            suffix=self.suffix,
-            time_to_key=self.time_to_key,
-        )
-        inspection = SourceFiles.inspect(label=SOURCE_FILE_LABEL)
+        layout = self._storage_layout()
+        inspection = self._source_inspection()
         grid = _GridShards(self.var_name)
         resolved: list[OffsetGroups] = []
 
@@ -502,6 +502,25 @@ class NetCDFDataset(ForcingDataset):
         self._shift = reads
         self._shift_columns = column_groups(groups.cells, None)
         return plan
+
+    def _storage_layout(self) -> StorageLayout:
+        """Where the shards of each storage key live."""
+
+        return StorageLayout(
+            base_dir=Path(self.base_dir),
+            prefix=self.prefix,
+            suffix=self.suffix,
+            time_to_key=self.time_to_key,
+        )
+
+    def _source_inspection(self) -> Inspection:
+        """Identity-checked access to the shards while the plan compiles.
+
+        Its ``open_container`` yields a NetCDF dataset (or an equivalent read
+        view) and its ``files()`` serves the compiled reads.
+        """
+
+        return SourceFiles.inspect(label=SOURCE_FILE_LABEL)
 
     def _storage_offset(self) -> timedelta:
         """Storage time minus logical time of each record."""
@@ -602,7 +621,7 @@ class NetCDFDataset(ForcingDataset):
         axes = shard.axes
         time_axis, y_axis, x_axis = axes
         read = self._selection_read
-        with self._store.files.open_netcdf(path) as dataset:
+        with self._store.files.open_container(path) as dataset:
             variable = dataset.variables[self.var_name]
             selectors: list[Any] = [slice(None)] * 3
             selectors[time_axis] = np.asarray(rows, dtype=np.int64)
@@ -645,6 +664,9 @@ class NetCDFDataset(ForcingDataset):
                 mask[:, positions] = np.ma.getmaskarray(block)
         return values if mask is None else np.ma.MaskedArray(values, mask)
 
+    def _source_zero(self) -> float:
+        return self._store.source_zero
+
     def _convert(self, values: np.ndarray) -> np.ndarray | dict[str, np.ndarray]:
         return self._store.finish(
             values, out_dtype=self.out_dtype, label="NetCDF dataset"
@@ -677,7 +699,7 @@ class NetCDFDataset(ForcingDataset):
         rows = (index,)
         path = self._store.path(key)
         axes = self._shards[path].axes
-        with self._store.files.open_netcdf(path) as dataset:
+        with self._store.files.open_container(path) as dataset:
             variable = dataset.variables[self.var_name]
             selectors: list[Any] = [slice(None)] * 3
             selectors[axes[0]] = np.asarray(rows[:1], dtype=np.int64)

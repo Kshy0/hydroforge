@@ -8,7 +8,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from pathlib import Path
 from typing import Annotated, Any, Literal
 
@@ -20,7 +20,6 @@ from hydroforge.mapping.cama import _cama_cell_targets, _cama_hires_source_cells
 from hydroforge.mapping.csr import CSRMatrix
 from hydroforge.mapping.engine import (
     _cell_area,
-    _hires_coo,
     _normalise_row,
     _normalise_rows,
     _raise_hires_oob_hint,
@@ -156,51 +155,48 @@ def build_regular_grid_mapping(
     )
 
 
-def _hires_mapping(
-    source: RegularGrid,
-    target_ids: np.ndarray,
-    rows: np.ndarray,
-    cols: np.ndarray,
-    data: np.ndarray,
-    coverage: np.ndarray,
-    metadata: Mapping[str, Any],
-) -> MappingTable:
-    """Assemble summed hires pixel areas as a ``catchment x source`` table.
+def _aggregated_pixels(
+    tiles: Iterable[tuple[np.ndarray, np.ndarray, np.ndarray]],
+    shape: tuple[int, int],
+    *,
+    allow_oob: bool,
+) -> tuple[CSRMatrix, np.ndarray]:
+    """Sum ``(row, area, source cell)`` pixels into a matrix and its coverage.
 
-    ``coverage`` is each catchment's area fraction that lies on the source
-    grid, like the covered-area fraction of overlap mappings.
+    Each tile is summed before the next one is decoded, so memory follows the
+    largest tile rather than the whole map. Areas stay float64 until every
+    pixel is summed: hundreds of pixels map to one source cell, and rounding
+    each of them first would lose measurable area. Coverage is the fraction
+    of each row's area on the source grid, zero for rows without pixels;
+    pixels outside the grid (cell ``-1``) are rejected unless ``allow_oob``.
     """
 
+    total = np.zeros(shape[0])
+    inside = np.zeros(shape[0])
+    pixels = outside = 0
+    rows: list[np.ndarray] = [np.empty(0, dtype=np.int64)]
+    cols: list[np.ndarray] = [np.empty(0, dtype=np.int64)]
+    data: list[np.ndarray] = [np.empty(0, dtype=np.float64)]
+    for row, area, cell in tiles:
+        total += np.bincount(row, weights=area, minlength=shape[0])
+        covered = cell >= 0
+        pixels += cell.size
+        outside += cell.size - int(np.count_nonzero(covered))
+        row, area, cell = row[covered], area[covered], cell[covered]
+        inside += np.bincount(row, weights=area, minlength=shape[0])
+        summed = CSRMatrix((area, (row, cell)), shape=shape, dtype=np.float64).tocoo()
+        rows.append(summed.row)
+        cols.append(summed.col)
+        data.append(summed.data)
+    if outside and not allow_oob:
+        raise ValueError(f"{outside}/{pixels} points fall outside the source grid")
     matrix = CSRMatrix(
-        (data, (rows, cols)),
-        shape=(target_ids.size, source._size),
+        (np.concatenate(data), (np.concatenate(rows), np.concatenate(cols))),
+        shape=shape,
         dtype=np.float64,
     )
-    return MappingTable._assemble(
-        target_ids=target_ids,
-        matrix=matrix,
-        source_x=source.x,
-        source_y=source.y,
-        coverage=coverage,
-        metadata={
-            **metadata,
-            "method": "hires_aggregate",
-            "normalization": "sum",
-            **_source_metadata(source),
-            "target_kind": "catchment",
-            "overlap_engine": "hires_aggregate",
-        },
-    )
-
-
-def _covered_fraction(
-    rows: np.ndarray, areas: np.ndarray, covered: np.ndarray, count: int
-) -> np.ndarray:
-    """Per-row fraction of ``areas`` flagged ``covered``; zero for empty rows."""
-
-    total = np.bincount(rows, weights=areas, minlength=count)
-    inside = np.bincount(rows[covered], weights=areas[covered], minlength=count)
-    return np.divide(inside, total, out=np.zeros(count), where=total > 0.0)
+    coverage = np.divide(inside, total, out=np.zeros(shape[0]), where=total > 0.0)
+    return matrix, coverage
 
 
 def _cama_cell_mapping(
@@ -302,24 +298,37 @@ def _cama_hires_mapping(
                 allow_oob_zero=allow_oob_zero,
                 metadata=metadata,
             )
-        catchment_idx, pixel_area, source_idx = _cama_hires_source_cells(
-            map_dir,
-            nx,
-            ny,
-            nextxy_data,
-            source,
+        matrix, coverage = _aggregated_pixels(
+            _cama_hires_source_cells(
+                map_dir,
+                nx,
+                ny,
+                nextxy_data,
+                source,
+                target_ids=target_ids,
+                hires_tag=hires_tag,
+                mapinfo_txt=mapinfo_txt,
+                hires_idx_precision=hires_idx_precision,
+                map_precision=map_precision,
+            ),
+            (target_ids.size, source._size),
             allow_oob=allow_oob_zero,
-            target_ids=target_ids,
-            hires_tag=hires_tag,
-            mapinfo_txt=mapinfo_txt,
-            hires_idx_precision=hires_idx_precision,
-            map_precision=map_precision,
         )
     except ValueError as exc:
         _raise_hires_oob_hint(exc, allow_oob_zero=allow_oob_zero)
         raise
-    rows, cols, data = _hires_coo(catchment_idx, source_idx, pixel_area)
-    coverage = _covered_fraction(
-        catchment_idx, pixel_area, source_idx >= 0, target_ids.size
+    return MappingTable._assemble(
+        target_ids=target_ids,
+        matrix=matrix,
+        source_x=source.x,
+        source_y=source.y,
+        coverage=coverage,
+        metadata={
+            **metadata,
+            "method": "hires_aggregate",
+            "normalization": "sum",
+            **_source_metadata(source),
+            "target_kind": "catchment",
+            "overlap_engine": "hires_aggregate",
+        },
     )
-    return _hires_mapping(source, target_ids, rows, cols, data, coverage, metadata)

@@ -53,6 +53,7 @@ from hydroforge.execution.structure import (
 )
 from hydroforge.io.construction_input import check_options_fingerprint
 from hydroforge.io.manifest import write_model_manifest
+from hydroforge.kernels.toolchain.metal import finish_metal_releases
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -414,7 +415,10 @@ class ModelRuntime:
                 value = module.__dict__.get(entry.name)
                 if isinstance(value, torch.Tensor) and value.dim() >= 1:
                     if value.shape[0] == extent:
-                        widths.append(value.numel() // extent * value.element_size())
+                        # A rank may own no rows at all.
+                        widths.append(
+                            value.numel() // max(extent, 1) * value.element_size()
+                        )
                 try:
                     shape = module._tensors._expected_shape(entry.name)
                 except ValueError:
@@ -506,8 +510,10 @@ class ModelRuntime:
         """Attempt every release of one materialization; return the failures.
 
         Captured programs may reference author-owned buffers, so execution
-        closes before the model releases the state it initialized.  The input
-        proxy's read handles close last; a later read reopens them.
+        closes before the model releases the state it initialized.  On Metal
+        the released programs then keep the model's tensors until the GPU has
+        run past them.  The input proxy's read handles close last; a later read
+        reopens them.
         """
 
         releases = [
@@ -520,6 +526,8 @@ class ModelRuntime:
         ]
         if self.model_state_entered:
             releases.append(self.owner.release_model_state)
+        if self.plan.device.type == "mps":
+            releases.append(finish_metal_releases)
         releases.append(self.owner.input_proxy.close)
         failures: list[BaseException] = []
         for release in releases:
@@ -713,6 +721,9 @@ class ModelRuntime:
                 opened_modules=plan.modules,
                 options=plan.options.resolved_dict(),
                 options_specialization=plan.options.specialization_key(),
+                output_sink=plan.output.config.sink,
+                netcdf_layout=plan.output.config.netcdf_layout,
+                checkpoint_format=plan.output.config.effective_checkpoint_format,
             )
         emit(
             self,
@@ -1095,6 +1106,11 @@ class ModelRuntime:
         error = None
         try:
             self.require_healthy(f"{type(self.owner).__name__}.reset_clock")
+            # An open window's steps are not checked yet: their failure is not
+            # the next run's.
+            failure = self.execution.status.check()
+            if failure is not None:
+                raise failure
         except BaseException as caught:
             error = caught
         self.channel.preflight(
@@ -1141,8 +1157,9 @@ class ModelRuntime:
         if not self.structure_hooks:
             return None
         context = StructuralUpdateContext(self)
-        for hook in self.structure_hooks:
-            hook(context)
+        with model_call(self.execution):
+            for hook in self.structure_hooks:
+                hook(context)
         return context.commit()
 
     def close(self, *, active_error: BaseException | None = None) -> None:

@@ -6,7 +6,6 @@
 
 from __future__ import annotations
 
-import atexit
 import math
 import weakref
 from collections.abc import Callable, Mapping
@@ -15,7 +14,7 @@ from datetime import datetime, timedelta
 from functools import partial
 from pathlib import Path
 from types import MappingProxyType
-from typing import Any
+from typing import Any, Literal
 
 import cftime
 import numpy as np
@@ -37,10 +36,18 @@ from hydroforge.core.expr import (
     parse_operation,
 )
 from hydroforge.core.naming import sanitize_symbol
+from hydroforge.core.shutdown import (
+    register_exit_callback,
+    unregister_exit_callback,
+)
 from hydroforge.core.time import utc_offset_label
+from hydroforge.io.adios2.options import Adios2Options
+from hydroforge.io.adios2.writer import Adios2OutputWriter
 from hydroforge.io.netcdf.encoding import saved_dtype
 from hydroforge.io.rank_output.schema import TIME_UNITS
 from hydroforge.io.rank_output.writer import RankOutputWriter
+from hydroforge.io.zarr.options import ZarrOptions
+from hydroforge.io.zarr.writer import ZarrOutputWriter
 from hydroforge.kernels.emulated import EmulatedTensor
 from hydroforge.kernels.toolchain import CompileRequest
 from hydroforge.kernels.toolchain.python import release_generated_module
@@ -57,6 +64,15 @@ from hydroforge.statistics.layout import (
     StatisticsVariableLayout,
     compile_statistics,
 )
+from hydroforge.statistics.local_windows import (
+    ClockVariable,
+    FoldDate,
+    FoldInner,
+    LocalFold,
+    LocalWindows,
+    Publish,
+    ResetInner,
+)
 from hydroforge.statistics.phases import (
     CLOCK_CONTROL_LAYOUT,
     CLOCK_CONTROLS,
@@ -71,15 +87,6 @@ from hydroforge.statistics.phases import (
     RESERVED_CONTROLS,
     SampleFlags,
     sample_phase,
-)
-from hydroforge.statistics.local_windows import (
-    ClockVariable,
-    FoldDate,
-    FoldInner,
-    LocalFold,
-    LocalWindows,
-    Publish,
-    ResetInner,
 )
 from hydroforge.statistics.point_clock import (
     KernelClock,
@@ -116,7 +123,7 @@ def _control_float_value(dtype: torch.dtype, value: float) -> float:
 
 
 def _weak_shutdown_callback(runtime: Any):
-    """Return an atexit callback that does not keep ``runtime`` alive."""
+    """Return an exit callback that does not keep ``runtime`` alive."""
 
     runtime_ref = weakref.ref(runtime)
 
@@ -148,12 +155,14 @@ class StatisticsLaunch:
     form a captured or device-loop launch uses.  ``mutated`` is the storage
     the program writes, which capture rollback restores; model sources are
     only read and every launch path rewrites the control scalars first.
+    ``gated``: phase 0 launches fewer kernels than a negative phase.
     """
 
     function: Callable[[Mapping[str, torch.Tensor], int, int], None]
     states: Mapping[str, torch.Tensor]
     block_size: int
     mutated: tuple[torch.Tensor, ...]
+    gated: bool = False
 
     def __call__(self, phase: int) -> None:
         self.function(self.states, self.block_size, phase)
@@ -198,7 +207,11 @@ class StatisticsRuntime:
     save_kernels: bool = False
     output_split_by_year: bool = False
     # OutputConfig.staging_dir: node-local directory NetCDF files append in.
-    output_staging_dir: Path | None = None
+    output_staging_dir: Path | Literal["auto"] | None = None
+    output_sink: Literal["netcdf", "zarr", "adios2", "memory"] = "netcdf"
+    netcdf_layout: Literal["per_variable", "rank_bundle"] = "per_variable"
+    zarr_options: ZarrOptions | None = None
+    adios2_options: Adios2Options | None = None
     ensemble_size: int = 1
     ensemble_member_ids: tuple[int, ...] | None = None
     max_pending_steps: int = 200
@@ -236,6 +249,8 @@ class StatisticsRuntime:
         # every step is a window, and dates publish from the clock.
         self._clock_timeline: PointClockTimeline | None = None
         self._clock_state: PointClockState | None = None
+        # After ``restart`` the next step begins the run, wherever it lies.
+        self._clock_restarted = False
         # (ring base, doubled midpoint, previous sampled doubled midpoint) of
         # the begun step.
         self._clock_values = (0, 0, 0)
@@ -331,8 +346,8 @@ class StatisticsRuntime:
                 "Generated statistics kernels will be saved",
                 directory=self.kernels_dir,
             )
-        self._atexit_callback = _weak_shutdown_callback(self)
-        atexit.register(self._atexit_callback)
+        self._exit_callback = _weak_shutdown_callback(self)
+        register_exit_callback(self._exit_callback)
         try:
             self._materialize_installation(self.installation)
         except BaseException:
@@ -732,36 +747,27 @@ class StatisticsRuntime:
             precisions=self.precisions,
         )
 
+    @property
+    def _fold_device(self) -> torch.device:
+        return torch.device("cpu") if self.device.type == "mps" else self.device
+
     def _allocate_clock_outputs(self, user: StatisticsCompilation) -> None:
         """The buffers of the user's outputs: each holds its last record.
 
-        The host folds local windows in torch; Metal has no float64 tensors,
-        so a variable with encoded float64 day partials folds on the CPU, and
-        every output of it (its index outputs too) lives there.
+        The host folds local windows in torch and float64, which Metal's
+        tensors lack: there the fold and its outputs live on the CPU.
         """
 
         self._output_keys = []
         plan = build_storage_plan(
             user.program, user.layouts, list(user.variable_ops), self.ensemble_size
         )
-        decoded = {
-            name
-            for name, operations in self._variable_ops.items()
-            if any(
-                isinstance(self._storage[StoragePlan.output(name, op)], EmulatedTensor)
-                for op in operations
-            )
-        }
         for slot in plan.slots.values():
             if not slot.output:
                 continue
             missing = float("nan") if slot.dtype.is_floating_point else -1
-            on_cpu = slot.owner in decoded or (
-                self.device.type == "mps" and slot.dtype == torch.float64
-            )
-            device = torch.device("cpu") if on_cpu else self.device
             self._clock_outputs[slot.name] = torch.full(
-                slot.shape, missing, dtype=slot.dtype, device=device
+                slot.shape, missing, dtype=slot.dtype, device=self._fold_device
             )
             self._output_keys.append(slot.name)
 
@@ -920,6 +926,7 @@ class StatisticsRuntime:
             self._kernel_states,
             self.block_size,
             (*self._storage.values(), self._kernel_states[CONTROL_ACCUM_WEIGHT]),
+            self._statistics_gated,
         )
         self._requests = self._request_builder(self._kernel_states, self.block_size)
 
@@ -969,6 +976,13 @@ class StatisticsRuntime:
             timeline = self._clock_timeline
             start = timeline.seconds_of(step.start, label="every model step start")
             end = timeline.seconds_of(step.end, label="every model step end")
+            if (
+                self._clock_restarted
+                and self._clock_state.start is None
+                and start != timeline.start_seconds
+            ):
+                self._start_clock(timeline.starting(start, end))
+                timeline = self._clock_timeline
             main = timeline.main_index(step.index)
             self._clock_values = self._clock_state.begin(
                 start,
@@ -1005,8 +1019,13 @@ class StatisticsRuntime:
             None
             if self._clock_state is None
             else (
+                # The first step after a restart may begin a run of its own.
+                self._clock_timeline,
+                self._clock_state,
                 self._clock_state.snapshot_state(),
+                self._clock_windows,
                 self._clock_windows.snapshot_state(),
+                self._clock_fold,
             ),
         )
 
@@ -1023,7 +1042,14 @@ class StatisticsRuntime:
         self.window_state.restore_snapshot_state(window_state)
         self._window_weight = np.float32(window_weight)
         if self._clock_state is not None:
-            dates, windows = clock_state
+            (
+                self._clock_timeline,
+                self._clock_state,
+                dates,
+                self._clock_windows,
+                windows,
+                self._clock_fold,
+            ) = clock_state
             self._clock_state.restore_snapshot_state(dates)
             self._clock_windows.restore_snapshot_state(windows)
 
@@ -1221,8 +1247,15 @@ class StatisticsRuntime:
                 self._last_outer_time_number = time_number
         self._current_time_index += 1
 
+    def _start_clock(self, timeline: PointClockTimeline) -> None:
+        """Begin a run of the point clock with nothing sampled."""
+
+        self._clock_timeline = timeline
+        self._clock_state = PointClockState(timeline)
+        self._start_local_windows()
+
     def _start_local_windows(self) -> None:
-        """Open the local windows of a run from the schedule start."""
+        """Open the local windows of a run from its start."""
 
         timeline = self._clock_timeline
         inner_keys, outer_keys = self._clock_keys
@@ -1260,7 +1293,7 @@ class StatisticsRuntime:
         self._clock_fold = LocalFold(
             tuple(variables),
             MappingProxyType(self._clock_outputs),
-            wide=self.device.type != "mps",
+            device=self._fold_device,
         )
 
     def _prepare_clock_finish(self) -> tuple[tuple[Any, ...], ...] | None:
@@ -1441,7 +1474,7 @@ class StatisticsRuntime:
         self._last_outer_time_number = None
 
     def restart(self) -> None:
-        """Discard results and partial windows before replaying a timeline.
+        """Discard results and partial windows; the next step begins a run.
 
         Keep captured tensor addresses: first-sample flags initialize the
         device accumulators when sampling resumes.
@@ -1462,8 +1495,8 @@ class StatisticsRuntime:
             # the discarded run's last dates.
             for record in self._clock_outputs.values():
                 record.fill_(float("nan") if record.dtype.is_floating_point else -1)
-            self._clock_state = PointClockState(self._clock_timeline)
-            self._start_local_windows()
+            self._clock_restarted = True
+            self._start_clock(self._clock_timeline)
 
     def _validate_next_time(
         self,
@@ -1676,9 +1709,10 @@ class StatisticsRuntime:
                 raise ValueError(
                     "structural updates cannot change installed output selection IDs"
                 )
-            fresh = find_indices_in_torch(
-                candidate, replacements.get(id(coordinate), coordinate)
-            ).to(installed.device)
+            target = replacements.get(id(coordinate), coordinate)
+            fresh = find_indices_in_torch(candidate.to(target.device), target).to(
+                installed.device
+            )
             updates.append((installed, fresh))
         return tuple(updates)
 
@@ -1704,7 +1738,7 @@ class StatisticsRuntime:
             },
             self._get_safe_name,
         )
-        collision = set(topology).intersection(self._tensor_registry, self._storage)
+        collision = set(topology).intersection({*self._tensor_registry, *self._storage})
         if collision:
             raise ValueError(
                 f"statistics scatter topology names collide with buffers {sorted(collision)}"
@@ -1755,6 +1789,7 @@ class StatisticsRuntime:
         self._statistics_lowering = result.lowering
         self._generated_modules = list(result.generated_modules)
         self._aggregator_function = result.function
+        self._statistics_gated = result.gated
         self._request_builder = result.requests
         self._settle_function = result.settle
         self._kernel_module = result.module
@@ -1777,11 +1812,11 @@ class StatisticsRuntime:
         ):
             pass
 
-    def _unregister_atexit(self) -> None:
-        callback = getattr(self, "_atexit_callback", None)
+    def _unregister_exit_callback(self) -> None:
+        callback = getattr(self, "_exit_callback", None)
         if callback is not None:
-            atexit.unregister(callback)
-            self._atexit_callback = None
+            unregister_exit_callback(callback)
+            self._exit_callback = None
 
     def close(self) -> None:
         if self._closed:
@@ -1790,7 +1825,7 @@ class StatisticsRuntime:
         with cleanup_on_exit(
             "statistics runtime",
             (
-                self._unregister_atexit,
+                self._unregister_exit_callback,
                 self._cleanup_generated_modules,
                 *((self.sink.close,) if self.sink is not None else ()),
             ),
@@ -1920,11 +1955,10 @@ class StatisticsRuntime:
                 outputs=len(self._output_keys),
             )
             return
-        writer = RankOutputWriter(
+        common = dict(
             metadata=self._output_metadata,
             coordinates=self._coord_cache,
             static_vars=self.static_vars,
-            variable_options=self.installation.netcdf_options,
             output_dir=self.output_dir,
             rank=self.rank,
             world_size=self.world_size,
@@ -1939,8 +1973,22 @@ class StatisticsRuntime:
             event_sink=self.event_sink,
             on_failure=self.on_write_failure,
             utc_offset=self._clock_label,
-            staging_dir=self.output_staging_dir,
         )
+        if self.output_sink == "zarr":
+            writer = ZarrOutputWriter(
+                zarr_options=self.zarr_options or ZarrOptions(), **common
+            )
+        elif self.output_sink == "adios2":
+            writer = Adios2OutputWriter(
+                adios2_options=self.adios2_options or Adios2Options(), **common
+            )
+        else:
+            writer = RankOutputWriter(
+                variable_options=self.installation.netcdf_options,
+                staging_dir=self.output_staging_dir,
+                netcdf_layout=self.netcdf_layout,
+                **common,
+            )
         self.sink = writer
         writer.start()
         emit(
@@ -1949,4 +1997,5 @@ class StatisticsRuntime:
             "statistics.streaming_ready",
             "Streaming statistics aggregation initialized",
             executors=self.num_workers,
+            sink=self.output_sink,
         )
