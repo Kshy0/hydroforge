@@ -11,7 +11,7 @@ from __future__ import annotations
 import inspect
 from collections.abc import Callable, Mapping
 from contextvars import copy_context
-from functools import partial
+from functools import cache, partial
 from math import prod
 from typing import Any, ClassVar, Literal, Self
 
@@ -88,6 +88,65 @@ def launch_triton_kernel(
         if warming():
             return selected.warmup(*args, grid=grid, **{**defaults, **kwargs})
         return launcher(*args, **{**defaults, **kwargs})
+
+    return launch
+
+
+@cache
+def _recording_stream(device: torch.device) -> torch.cuda.Stream:
+    return torch.cuda.Stream(device)
+
+
+class _RecordedLaunches:
+    """The launch of :func:`record_triton_launches` on a CUDA device."""
+
+    __slots__ = ("bound", "device", "graph", "launches")
+
+    def __init__(self, launches: tuple[Launch, ...], device: torch.device) -> None:
+        self.launches = launches
+        self.device = device
+        self.bound = False
+        self.graph: torch.cuda.CUDAGraph | None = None
+
+    def __call__(self) -> None:
+        # Warm-up only compiles, and a capture in progress cannot hold a replay.
+        compiling = warming()
+        if compiling or not self.bound or torch.cuda.is_current_stream_capturing():
+            for launch in self.launches:
+                launch()
+            self.bound = self.bound or not compiling
+            return
+        if self.graph is None:
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph, stream=_recording_stream(self.device)):
+                for launch in self.launches:
+                    launch()
+            self.graph = graph
+        self.graph.replay()
+
+
+def record_triton_launches(*launches: Launch, device: torch.device) -> Launch:
+    """Return one launch of ``launches`` in order, without their host cost.
+
+    This is intended for the fixed sequences of a :class:`TritonProgram`:
+    every call must launch the same kernels in the same grids with the same
+    buffers and scalars. Only the contents of the buffers may change, and the
+    host may not choose a launch by them. The first call launches them one by
+    one, which compiles and binds them; the next one records them in a CUDA
+    graph, which all later calls replay on the caller's stream. Inside
+    another capture, and on devices without CUDA graphs, every call launches
+    them one by one. ``device`` is the active device of the calls. Create the
+    launch during ``prepare`` and retain it.
+    """
+
+    if device.type == "cuda":
+        if device.index is None:
+            device = torch.device("cuda", torch.cuda.current_device())
+        return _RecordedLaunches(launches, device)
+
+    def launch() -> None:
+        for step in launches:
+            step()
 
     return launch
 
@@ -447,6 +506,11 @@ class _TritonProgramImplementation(KernelImplementation):
         kinds = {**spec.compile_time, **spec.runtime_scalars}
         self.scalar_types = {name: kinds[name] for name in self.names}
         self.prepare = declaration.prepare
+        self._capturable = declaration.capturable
+
+    @property
+    def capturable(self) -> bool:
+        return self._capturable
 
     def _compile(self, call: KernelCall) -> Launch:
         arguments = dict(call.arguments)
@@ -484,15 +548,21 @@ class TritonProgram(KernelDeclaration):
     and returns the launch; its inner kernels launch through
     :func:`launch_triton_kernel`, which applies the resolved scalar precision.
     Retain inner launch helpers in ``prepare`` so repeated calls reuse their
-    binding. Execution requires the bound driver/device to remain active.
+    binding; :func:`record_triton_launches` joins a fixed sequence of them.
+    Execution requires the bound driver/device to remain active.
+    ``capturable=False`` declares a program whose host reads the device or
+    chooses its launches, which a CUDA graph cannot capture.
     """
 
     toolchain: ClassVar[str] = "triton"
 
     prepare: Callable[..., Callable[[], Any]]
+    capturable: bool = True
 
-    def __init__(self, prepare: Callable[..., Callable[[], Any]], /) -> None:
-        super().__init__(prepare=prepare)
+    def __init__(
+        self, prepare: Callable[..., Callable[[], Any]], /, **fields: Any
+    ) -> None:
+        super().__init__(prepare=prepare, **fields)
 
     @model_validator(mode="after")
     def _validate_prepare(self) -> Self:
@@ -510,4 +580,10 @@ class TritonProgram(KernelDeclaration):
         return _TritonProgramImplementation(spec, backend, self)
 
 
-__all__ = ["TritonKernel", "TritonProgram", "TritonSequence", "launch_triton_kernel"]
+__all__ = [
+    "TritonKernel",
+    "TritonProgram",
+    "TritonSequence",
+    "launch_triton_kernel",
+    "record_triton_launches",
+]

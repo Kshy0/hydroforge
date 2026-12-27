@@ -284,7 +284,14 @@ def _target(device: int) -> tuple[str, bool]:
     supported = _supported_architectures()
     if arch in supported:
         return f"sm_{arch}", True
-    return f"compute_{max(a for a in supported if a <= arch)}", False
+    older = [a for a in supported if a <= arch]
+    if not older:
+        raise RuntimeError(
+            f"{properties.name} (sm_{arch}) is not supported by the runtime compiler "
+            f"of CUDA {torch.version.cuda}, which starts at sm_{min(supported)}; "
+            "install PyTorch for an older CUDA version"
+        )
+    return f"compute_{max(older)}", False
 
 
 @cache

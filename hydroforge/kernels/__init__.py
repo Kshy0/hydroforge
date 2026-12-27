@@ -32,6 +32,7 @@ from hydroforge.kernels.triton import (
     TritonProgram,
     TritonSequence,
     launch_triton_kernel,
+    record_triton_launches,
 )
 
 __all__ = [
@@ -56,6 +57,7 @@ __all__ = [
     "module_enabled",
     "module_flag",
     "output_requested",
+    "record_triton_launches",
     "running_slots",
     "with_slots",
 ]
