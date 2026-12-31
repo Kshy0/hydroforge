@@ -29,4 +29,16 @@ testing     Module construction helpers for tests (same layer as model).
 audit       Standalone extractor/validator for HF-UPSTREAM-FIX annotations.
 """
 
+import os
+import sys
+
 __all__: list[str] = []
+
+if sys.platform == "darwin":
+    # Numba's OpenMP threads bring a second libomp beside PyTorch's, and the two
+    # abort the process at the first parallel function. Numba's own workqueue
+    # needs no OpenMP; it runs one parallel call at a time.
+    os.environ.setdefault("NUMBA_THREADING_LAYER", "workqueue")
+    if "numba" in sys.modules:
+        # Functions loaded from Numba's cache do not reread the environment.
+        sys.modules["numba"].core.config.reload_config()

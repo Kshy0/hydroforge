@@ -213,18 +213,17 @@ void write_scalar(id<MTLBuffer> buffer, NSUInteger offset, pybind11::handle valu
 
 MTLLanguageVersion latest_stable_msl_version() {
   // Select the newest language revision exposed by the build SDK and host OS.
+  // PyTorch itself needs macOS 14 (MSL 3.1).
+#if __MAC_OS_X_VERSION_MAX_ALLOWED >= 270000
+  if (@available(macOS 27.0, *)) return MTLLanguageVersion4_1;
+#endif
 #if __MAC_OS_X_VERSION_MAX_ALLOWED >= 260000
   if (@available(macOS 26.0, *)) return MTLLanguageVersion4_0;
 #endif
 #if __MAC_OS_X_VERSION_MAX_ALLOWED >= 150000
   if (@available(macOS 15.0, *)) return MTLLanguageVersion3_2;
 #endif
-#if __MAC_OS_X_VERSION_MAX_ALLOWED >= 140000
-  if (@available(macOS 14.0, *)) return MTLLanguageVersion3_1;
-#endif
-  TORCH_CHECK(@available(macOS 13.0, *),
-              "Hydroforge Metal kernels require macOS 13 or newer (MSL 3.0)");
-  return MTLLanguageVersion3_0;
+  return MTLLanguageVersion3_1;
 }
 
 int64_t compile_library(const std::string& source, bool fast_math) {
@@ -234,8 +233,7 @@ int64_t compile_library(const std::string& source, bool fast_math) {
     NSError* error = nil;
     MTLCompileOptions* compile_options =
         [[[MTLCompileOptions alloc] init] autorelease];
-    // Avoid the unreliable implicit default in a Torch JIT extension.  The
-    // kernels require at least MSL 3.0 for atomic_float.
+    // Avoid the unreliable implicit default in a Torch JIT extension.
     compile_options.languageVersion = latest_stable_msl_version();
     // Metal compiles with fast math unless told otherwise; physics kernels
     // follow HydroForge's math mode instead.

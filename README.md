@@ -11,6 +11,7 @@ input preparation tools, forcing interfaces, and model options.
 Python 3.11+ is required. Install a PyTorch build for your device first. The lowest
 versions we test and support are PyTorch 2.14 with Triton 3.8, and the oldest GPU is
 the V100. Lower versions are not ruled out and may work; they are simply untested.
+On macOS, use the latest PyTorch release (2.16 or later).
 
 The V100 needs the CUDA 12.6 build of PyTorch 2.14, the last release that supports it:
 

@@ -81,17 +81,6 @@ def temporary_environment(changes: Mapping[str, str]):
         yield
 
 
-def clear_abandoned_torch_lock(build_dir: Path) -> None:
-    """Remove a PyTorch extension build lock left by an interrupted compile.
-
-    ``torch.utils.cpp_extension`` uses a lock file named ``lock`` in the build
-    directory and waits indefinitely when it already exists.  The caller holds
-    HydroForge's exclusive per-fingerprint compile lock for ``build_dir``, so
-    no live compiler can own that file: any existing lock is abandoned.
-    """
-    (build_dir / "lock").unlink(missing_ok=True)
-
-
 def _read_compile_lock_holder(
     lock_path: Path,
 ) -> tuple[str | None, int | None, float | None, str]:

@@ -6,7 +6,7 @@
 
 """Metal toolchain: the Objective-C++ bridge, libraries, pipelines and ICBs.
 
-The bridge (``metal.mm``) is built once per environment as a PyTorch
+The bridge (``metal.mm``) is built once per PyTorch version as a PyTorch
 extension.  An MSL library compiles once per source text and origin
 (:func:`library`); each kernel and function-constant specialization of a
 library is one pipeline, cached by its dispatcher.  Argument bindings, command
@@ -31,9 +31,6 @@ import torch
 
 from hydroforge.core.errors import ResourceCleanupError, cleanup_on_exit
 from hydroforge.kernels.toolchain.cache import (
-    acquire_compile_lock,
-    clear_abandoned_torch_lock,
-    release_compile_lock,
     serialized_compilation,
     temporary_environment,
 )
@@ -71,25 +68,20 @@ def load_metal_kernel():
     build_path = executable_dir if old_path is None else f"{executable_dir}:{old_path}"
     source = Path(__file__).with_suffix(".mm")
     name = "hydroforge_metal_kernel"
-    build_dir = Path(_get_build_directory(name, verbose=False))
-    lock_path = build_dir / ".hydroforge_compile.lock"
-    # Torch's own build lock waits forever on a file left by an interrupted
-    # compile. Holding HydroForge's bounded, liveness-checked lock proves any
-    # torch lock in this directory is abandoned before torch sees it.
-    token, _ = acquire_compile_lock(lock_path)
-    with cleanup_on_exit(
-        "Metal compile lock", (lambda: release_compile_lock(lock_path, token),)
-    ):
-        clear_abandoned_torch_lock(build_dir)
-        with temporary_environment({"PATH": build_path}):
-            return load(
-                name=name,
-                sources=[str(source)],
-                extra_cflags=["-O3", "-std=c++20", "-fno-objc-arc", "-fblocks"],
-                extra_ldflags=["-framework", "Metal", "-framework", "Foundation"],
-                build_directory=str(build_dir),
-                verbose=False,
-            )
+    # Ninja does not track PyTorch's headers, which it sees as system headers: a
+    # bridge built for another version would be loaded as it is.
+    build_dir = Path(_get_build_directory(name, verbose=False)) / torch.__version__
+    build_dir.mkdir(parents=True, exist_ok=True)
+    # Processes that build at the same time wait on torch's own lock.
+    with temporary_environment({"PATH": build_path}):
+        return load(
+            name=name,
+            sources=[str(source)],
+            extra_cflags=["-O3", "-std=c++20", "-fno-objc-arc", "-fblocks"],
+            extra_ldflags=["-framework", "Metal", "-framework", "Foundation"],
+            build_directory=str(build_dir),
+            verbose=False,
+        )
 
 
 def finish_metal_releases() -> None:

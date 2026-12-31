@@ -17,7 +17,9 @@ Compile policy
       compile time of VIC's largest kernels). It only chooses per-thread vector
       widths for memory accesses; when every pointer tensor is 1-D with no more
       elements than the block has threads, the only choice is the default
-      layout.
+      layout. Accesses through a scalar pointer have no layout. A block wider
+      than its threads (128 with Triton's default warps) keeps the pass, so a
+      large kernel should declare ``block_sizes={"triton": 128}``.
     - Software pipelining (``num_stages``) only transforms loads feeding dot or
       tensor-descriptor operations; without them ``num_stages=1`` yields the
       same code and skips the latency analysis.
@@ -64,7 +66,7 @@ from hydroforge.kernels.codegen.types import SCALARS
 from hydroforge.kernels.toolchain import CompileRequest
 from hydroforge.platform.backend import TRITON
 
-_POLICY = "hydroforge-physics-v3-fallback"
+_POLICY = "hydroforge-physics-v4-scalar-pointers"
 _logger = logging.getLogger(__name__)
 _native_specializations: set[str] = set()
 _policy_attempt: ContextVar[list[bool] | None] = ContextVar(
@@ -72,7 +74,12 @@ _policy_attempt: ContextVar[list[bool] | None] = ContextVar(
 )
 _MEMORY_OP = re.compile(r"\btt\.(?:load|store|atomic_rmw|atomic_cas)\b")
 _POINTER_TENSOR = re.compile(r"tensor<([0-9x]+)x!tt\.ptr<")
+# Atomic operations print their operand types as a list in parentheses.
+_SCALAR_POINTER = re.compile(r": \(?!tt\.ptr<")
+_DESCRIPTOR_OP = re.compile(r"\btt\.descriptor_")
 _PIPELINED_OPS = re.compile(r"\btt\.(?:dot|dot_scaled)\b|\btt\.descriptor_|\bttng\.")
+# TTIR lines above which the coalescing pass takes several seconds.
+_LARGE_KERNEL = 2000
 _state = threading.local()
 _active_policy: ContextVar[bool] = ContextVar(
     "hydroforge_triton_compile_policy", default=False
@@ -135,20 +142,32 @@ def _record_native(key: str) -> None:
         )
 
 
-def _coalesce_is_identity(ttir: str, threads: int) -> bool:
-    """Whether every memory access is 1-D and no wider than the block."""
+def _pointer_shapes(ttir: str) -> list[tuple[int, ...]] | None:
+    """Shapes of the pointer tensors every memory access uses.
 
+    Accesses through a scalar pointer are left out: they have no layout, and
+    the coalescing pass ignores them. None means that some access is of
+    another kind, such as a tensor descriptor, whose layout that pass chooses
+    by other rules.
+    """
+
+    shapes: list[tuple[int, ...]] = []
     for line in ttir.splitlines():
+        if _DESCRIPTOR_OP.search(line):
+            return None
         if not _MEMORY_OP.search(line):
             continue
-        shapes = _POINTER_TENSOR.findall(line)
-        if not shapes:
-            return False
-        for shape in shapes:
-            dims = shape.split("x")
-            if len(dims) != 1 or int(dims[0]) > threads:
-                return False
-    return True
+        found = _POINTER_TENSOR.findall(line)
+        if not found and not _SCALAR_POINTER.search(line):
+            return None
+        shapes += (tuple(map(int, shape.split("x"))) for shape in found)
+    return shapes
+
+
+def _coalesce_is_identity(shapes: list[tuple[int, ...]], threads: int) -> bool:
+    """Whether every pointer tensor is 1-D and no wider than the block."""
+
+    return all(len(shape) == 1 and shape[0] <= threads for shape in shapes)
 
 
 def _compile_with_fallback(compile_fn):
@@ -275,14 +294,21 @@ def _install() -> bool:
             if attempt_cell is None:
                 return make_ttgir(src, metadata)
             ttir = str(src)
-            if any(
-                _MEMORY_OP.search(line) and not _POINTER_TENSOR.search(line)
-                for line in ttir.splitlines()
-            ):
+            shapes = _pointer_shapes(ttir)
+            if shapes is None:
                 return make_ttgir(src, metadata)
             threads = getattr(options, "warp_size", 32) * options.num_warps
             compile_ttgir = make_ttgir
-            skip_coalesce = _coalesce_is_identity(ttir, threads)
+            skip_coalesce = _coalesce_is_identity(shapes, threads)
+            lines = ttir.count("\n")
+            if not skip_coalesce and lines > _LARGE_KERNEL:
+                _logger.info(
+                    "Triton kernel with %d TTIR lines keeps the slow coalescing "
+                    "pass: a pointer tensor has several dimensions or more "
+                    "elements than the block has threads (%d)",
+                    lines,
+                    threads,
+                )
             single_stage = (
                 options.num_stages != 1 and _PIPELINED_OPS.search(ttir) is None
             )

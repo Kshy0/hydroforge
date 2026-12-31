@@ -15,7 +15,9 @@ authors = [
 ]
 dependencies = [
     "pydantic>=2",
-    "torch>=2.14",
+    "torch>=2.14; sys_platform != 'darwin'",
+    # Metal follows the latest PyTorch release.
+    "torch>=2.16; sys_platform == 'darwin'",
     "netCDF4",
     "numpy",
     "numba",

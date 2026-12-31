@@ -606,42 +606,52 @@ class StreamingOutputPipeline(ABC):
 
         flags: list[tuple[torch.Tensor, str, str]] = []
         rows: list[tuple[OutputStream, int, int]] = []
-        for name, storage in values.items():
-            dtype = self._dtypes[name]
-            # Values are logical: the statistics runtime decodes encoded
-            # storage before it reaches this writer.
-            if type(storage) is not torch.Tensor:
-                raise TypeError(
-                    f"{self._label} output {name!r} requires an ordinary tensor "
-                    f"of logical values, got {type(storage).__name__}"
-                )
-            storage = storage.detach()
-            flag = narrowing_flag(storage, dtype, name=name)
-            if flag is not None:
-                flags.append(flag)
-            for stream in self._streams[name]:
-                slot, row = self._next_row(stream, dt=dt)
-                source = (
-                    storage
-                    if stream.component is None
-                    else storage[..., stream.component]
-                ).detach()
-                target = stream.buffers[slot][row]
-                try:
-                    if source.device.type == "mps" and (
-                        target.data_ptr() % 4 or source.dtype != target.dtype
-                    ):
-                        # MPS copies into host memory need 4-byte aligned targets
-                        # (rows of 1- or 2-byte values may start unaligned in a
-                        # slot), and a float32 row widened into a float64 slot is
-                        # left unwritten (torch 2.14): convert on the host.
-                        source = source.cpu()
-                    target.copy_(source)
-                finally:
-                    # A retained copy/narrowing failure must not keep a view
-                    # alive after close drops the writer's ring buffers.
-                    del target
-                rows.append((stream, slot, row))
+        queued = False
+        try:
+            for name, storage in values.items():
+                dtype = self._dtypes[name]
+                # Values are logical: the statistics runtime decodes encoded
+                # storage before it reaches this writer.
+                if type(storage) is not torch.Tensor:
+                    raise TypeError(
+                        f"{self._label} output {name!r} requires an ordinary tensor "
+                        f"of logical values, got {type(storage).__name__}"
+                    )
+                storage = storage.detach()
+                flag = narrowing_flag(storage, dtype, name=name)
+                if flag is not None:
+                    flags.append(flag)
+                for stream in self._streams[name]:
+                    slot, row = self._next_row(stream, dt=dt)
+                    source = (
+                        storage
+                        if stream.component is None
+                        else storage[..., stream.component]
+                    ).detach()
+                    target = stream.buffers[slot][row]
+                    try:
+                        if source.device.type == "mps" and source.dtype != target.dtype:
+                            # MPS has no float64 to widen a row into: convert on
+                            # the host.
+                            source = source.cpu()
+                        wait = True
+                        if source.device.type == "mps":
+                            # Torch 2.16 returns stale rows from a queued copy
+                            # unless both sides are laid out alike.
+                            source = source.contiguous()
+                            wait = source.stride() != target.stride()
+                            queued |= not wait
+                        target.copy_(source, non_blocking=not wait)
+                    finally:
+                        # A retained copy/narrowing failure must not keep a view
+                        # alive after close drops the writer's ring buffers.
+                        del target
+                    rows.append((stream, slot, row))
+        finally:
+            # MPS rows are only queued above: one wait lands them all, also
+            # before a failure can release the ring they write to.
+            if queued:
+                torch.mps.synchronize()
         # A rejected step leaves no row behind and the writer usable.
         failure = None if status is None else status.verify()
         if failure is not None:

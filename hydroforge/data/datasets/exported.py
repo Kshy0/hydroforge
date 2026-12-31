@@ -9,7 +9,6 @@
 from __future__ import annotations
 
 import logging
-import sys
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import timedelta
@@ -686,9 +685,8 @@ class ExportedDataset(ForcingDataset):
 
         A shared column shift is one contiguous slice. Small mixed-shift
         selections use their precompiled groups; larger selections use the
-        parallel Numba gather without separately prefilling its output.
-        macOS (and an environment without Numba) keeps the grouped NumPy path,
-        avoiding a second OpenMP runtime alongside PyTorch.
+        parallel Numba gather without separately prefilling its output. An
+        environment without Numba keeps the grouped NumPy path.
         """
         T, C = data.shape
         if groups is not None and len(groups) == 1:
@@ -703,11 +701,7 @@ class ExportedDataset(ForcingDataset):
             if lo < hi:
                 out[lo - base_t : hi - base_t] = data[lo:hi]
             return out
-        gather = (
-            _numba_gather()
-            if C >= _NUMBA_C_THRESHOLD and sys.platform != "darwin"
-            else None
-        )
+        gather = _numba_gather() if C >= _NUMBA_C_THRESHOLD else None
         if gather is not None:
             return gather(data, shift, base_t, length, float(oob_fill))
         out = np.full((length, C), oob_fill, dtype=data.dtype)
